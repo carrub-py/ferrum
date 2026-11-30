@@ -857,12 +857,20 @@ impl BrowserApp {
                 );
             }
             IpcCommand::ToggleShieldGlobal => {
+                let mut next_state = true;
                 if let Ok(mut engine) = self.adblock.write() {
                     let next = !engine.is_enabled();
                     engine.set_enabled(next);
                     self.storage.settings.shield_enabled = next;
+                    next_state = next;
+                }
+                for tab in &self.tabs {
+                    if let Some(wv) = &tab.webview {
+                        webview_hooks::sync_tracking_prevention(wv, next_state);
+                    }
                 }
                 self.storage.save_settings();
+                self.sync_page_shield_scripts_on_active_tab();
                 self.reload_active_if_web();
                 self.ui_dirty = true;
             }
@@ -905,6 +913,39 @@ impl BrowserApp {
                 self.storage.settings.strip_tracking_params =
                     !self.storage.settings.strip_tracking_params;
                 self.storage.save_settings();
+                self.ui_dirty = true;
+            }
+            IpcCommand::ToggleBlockPopups => {
+                let mut next_state = true;
+                if let Ok(mut engine) = self.adblock.write() {
+                    let next = !engine.is_block_popups();
+                    engine.set_block_popups(next);
+                    self.storage.settings.block_popups = next;
+                    next_state = next;
+                }
+                self.storage.save_settings();
+                self.show_toast(if next_state {
+                    "Bloqueador de ventanas emergentes activado"
+                } else {
+                    "Bloqueador de ventanas emergentes pausado"
+                });
+                self.ui_dirty = true;
+            }
+            IpcCommand::ToggleTwitchDiscreet => {
+                let mut next_state = true;
+                if let Ok(mut engine) = self.adblock.write() {
+                    let next = !engine.is_twitch_discreet();
+                    engine.set_twitch_discreet(next);
+                    self.storage.settings.twitch_discreet_ads = next;
+                    next_state = next;
+                }
+                self.storage.save_settings();
+                self.sync_page_shield_scripts_on_active_tab();
+                self.show_toast(if next_state {
+                    "Modo Twitch Discreto activado (pantalla chica + silencio)"
+                } else {
+                    "Modo Twitch Discreto desactivado"
+                });
                 self.ui_dirty = true;
             }
             IpcCommand::StartElementPicker => self.start_element_picker(),

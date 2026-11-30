@@ -29,6 +29,10 @@ const COMMUNITY_FILTER_LISTS: &[(&str, &str)] = &[
         "Fanboy Cookies",
         "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
     ),
+    (
+        "URLhaus Malware",
+        "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt",
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +42,7 @@ pub enum BlockCategory {
     Analytics,
     Social,
     Security,
+    Popup,
     EasyList,
     Custom,
 }
@@ -50,6 +55,7 @@ impl BlockCategory {
             Self::Analytics => "Analítica",
             Self::Social => "Social",
             Self::Security => "Malware/Minero",
+            Self::Popup => "Popup",
             Self::EasyList => "EasyList",
             Self::Custom => "Personalizado",
         }
@@ -62,6 +68,7 @@ impl BlockCategory {
             Self::Analytics => 19_000,
             Self::Social => 24_000,
             Self::Security => 65_000,
+            Self::Popup => 85_000,
             Self::Custom => 22_000,
         }
     }
@@ -88,6 +95,8 @@ pub struct AdBlockEngine {
     cosmetic_enabled: bool,
     block_cookie_banners: bool,
     anti_fingerprint: bool,
+    block_popups: bool,
+    twitch_discreet_ads: bool,
     builtin_domains: HashMap<&'static str, BlockCategory>,
     custom_blocked: HashSet<String>,
     allowlist: HashSet<String>,
@@ -150,6 +159,8 @@ impl AdBlockEngine {
             cosmetic_enabled: settings.cosmetic_filtering,
             block_cookie_banners: settings.block_cookie_banners,
             anti_fingerprint: settings.anti_fingerprint,
+            block_popups: settings.block_popups,
+            twitch_discreet_ads: settings.twitch_discreet_ads,
             builtin_domains,
             custom_blocked,
             allowlist,
@@ -201,6 +212,22 @@ impl AdBlockEngine {
 
     pub fn set_anti_fingerprint(&mut self, enabled: bool) {
         self.anti_fingerprint = enabled;
+    }
+
+    pub fn is_block_popups(&self) -> bool {
+        self.block_popups
+    }
+
+    pub fn set_block_popups(&mut self, enabled: bool) {
+        self.block_popups = enabled;
+    }
+
+    pub fn is_twitch_discreet(&self) -> bool {
+        self.twitch_discreet_ads
+    }
+
+    pub fn set_twitch_discreet(&mut self, enabled: bool) {
+        self.twitch_discreet_ads = enabled;
     }
 
     pub fn total_blocked(&self) -> u64 {
@@ -495,7 +522,10 @@ pub fn download_and_compile_filter_lists(
     for &(_name, list_url) in COMMUNITY_FILTER_LISTS {
         let resp = agent
             .get(list_url)
-            .header("User-Agent", "FerrumBrowser/0.3")
+            .header(
+                "User-Agent",
+                concat!("FerrumBrowser/", env!("CARGO_PKG_VERSION")),
+            )
             .call();
         if let Ok(mut response) = resp
             && let Ok(text) = response.body_mut().read_to_string()
@@ -710,11 +740,24 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     }
   };
 
-  // --- 2. PRIVACY HARDENING (GPC + ANTI-BEACON + BATTERY FINGERPRINT GUARD) ---
+  // --- 2. PRIVACY HARDENING (GPC + ANTI-BEACON + FINGERPRINT GUARD + LINK PING STRIP) ---
   window.__ferrumAntiFpEnabled = true;
   try {
     Object.defineProperty(navigator, 'globalPrivacyControl', { get: () => true, configurable: true });
     Object.defineProperty(navigator, 'doNotTrack', { get: () => '1', configurable: true });
+    const origCores = navigator.hardwareConcurrency || 4;
+    const normCores = origCores >= 8 ? 8 : 4;
+    Object.defineProperty(navigator, 'hardwareConcurrency', {
+      get: () => (window.__ferrumAntiFpEnabled ? normCores : origCores),
+      configurable: true
+    });
+    if ('deviceMemory' in navigator) {
+      const origMem = navigator.deviceMemory;
+      Object.defineProperty(navigator, 'deviceMemory', {
+        get: () => (window.__ferrumAntiFpEnabled ? 8 : origMem),
+        configurable: true
+      });
+    }
     if (typeof navigator.getBattery === 'function') {
       const origBattery = navigator.getBattery.bind(navigator);
       navigator.getBattery = function() {
@@ -737,6 +780,11 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
         return origBeacon(url, data);
       };
     }
+    document.addEventListener('click', (e) => {
+      if (!window.__ferrumAntiFpEnabled) return;
+      const a = e.target && e.target.closest ? e.target.closest('a[ping]') : null;
+      if (a) a.removeAttribute('ping');
+    }, { capture: true, passive: true });
   } catch (_) {}
 
   window.__ferrumSetAntiFp = function(enabled) {
@@ -1308,9 +1356,315 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     };
   }
 
+  // --- 11. MODO TWITCH DISCRETO (Mini-screen + Auto-Mute + Display Banner Cleanup) ---
+  // Strictly gated to *.twitch.tv top-frame so non-Twitch websites incur ZERO overhead.
+  const IS_TWITCH = window.top === window && /(^|\.)twitch\.tv$/i.test(location.hostname);
+  if (IS_TWITCH) {
+    const TWITCH_DISCREET_CSS = `
+      /* Hide standalone Twitch display/sidebar banners without touching the stream or chat */
+      [data-a-target="ad-banner"],
+      .stream-display-ad__wrapper,
+      .stream-display-ad,
+      .tw-ad-banner,
+      [data-test-selector="stream-display-ad"],
+      [data-test-selector="display-ad-slot"],
+      .display-ad-slot {
+        display: none !important;
+        visibility: hidden !important;
+        height: 0 !important;
+        min-height: 0 !important;
+        overflow: hidden !important;
+        pointer-events: none !important;
+      }
+
+      /* Discreet corner mini-screen while SSAI video ad break runs */
+      .__ferrum_tw_ad_active {
+        position: relative !important;
+      }
+      .__ferrum_tw_ad_active video {
+        position: absolute !important;
+        width: 232px !important;
+        height: 130px !important;
+        right: 16px !important;
+        bottom: 56px !important;
+        left: auto !important;
+        top: auto !important;
+        border-radius: 12px !important;
+        object-fit: cover !important;
+        opacity: 0.44 !important;
+        filter: saturate(0.45) brightness(0.84) !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.78) !important;
+        z-index: 35 !important;
+        transition: opacity 180ms ease, filter 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+      }
+      .__ferrum_tw_ad_active video:hover {
+        opacity: 0.88 !important;
+        filter: none !important;
+      }
+      #__ferrum_tw_discreet_card {
+        position: absolute;
+        inset: 0 0 46px 0;
+        z-index: 25;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at 50% 42%, rgba(22, 22, 30, 0.90), rgba(7, 7, 10, 0.96));
+        pointer-events: none;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
+      }
+      .__ftw_pill {
+        pointer-events: auto;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 9px;
+        max-width: 340px;
+        padding: 18px 22px;
+        border-radius: 16px;
+        background: rgba(16, 16, 22, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+        color: rgba(255, 255, 255, 0.92);
+        text-align: center;
+        backdrop-filter: blur(16px);
+      }
+      .__ftw_badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        color: #d8b4fe;
+        background: rgba(168, 85, 247, 0.16);
+        border: 1px solid rgba(168, 85, 247, 0.28);
+        border-radius: 999px;
+        padding: 3px 10px;
+      }
+      .__ftw_dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #bf5af2;
+        box-shadow: 0 0 8px rgba(191, 90, 242, 0.8);
+      }
+      .__ftw_title {
+        font-size: 13.5px;
+        font-weight: 600;
+        color: #fff;
+      }
+      .__ftw_sub {
+        font-size: 11.5px;
+        color: rgba(255, 255, 255, 0.56);
+        line-height: 1.4;
+      }
+      .__ftw_actions {
+        display: flex;
+        gap: 7px;
+        margin-top: 2px;
+      }
+      .__ftw_btn {
+        height: 27px;
+        padding: 0 11px;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.08);
+        color: rgba(255, 255, 255, 0.9);
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 550;
+        cursor: pointer;
+        transition: background 120ms ease;
+      }
+      .__ftw_btn:hover {
+        background: rgba(255, 255, 255, 0.16);
+      }
+    `;
+
+    const AD_SELECTORS = [
+      '[data-a-target="video-ad-label"]',
+      '[data-a-target="video-ad-countdown"]',
+      '[data-test-selector="ad-banner-default-text"]',
+      '[data-a-target="ax-overlay"]',
+      '[data-a-target="video-ad-info-bar"]',
+      '.video-player [aria-label*="Advertisement" i]',
+      '.video-player [aria-label*="Anuncio" i]',
+      '[data-a-target="video-player"] [aria-label*="Advertisement" i]',
+      '[data-a-target="video-player"] [aria-label*="Anuncio" i]'
+    ].join(',');
+
+    let twTimer = null;
+    let inAd = false;
+    let missCount = 0;
+    let activeContainer = null;
+    let activeVideo = null;
+    let savedMuted = false;
+    let savedVolume = 1;
+    let userExpandedThisBreak = false;
+    let userUnmutedThisBreak = false;
+
+    function isVisibleEl(el) {
+      if (!el || !el.isConnected) return false;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+
+    function detectTwitchAd() {
+      const nodes = document.querySelectorAll(AD_SELECTORS);
+      for (const el of nodes) {
+        if (!isVisibleEl(el)) continue;
+        const container = el.closest(
+          '[data-test-selector="video-player__video-container"], .video-player__container, [data-a-target="video-player"], .video-player'
+        );
+        if (!container) continue;
+        const vid = container.querySelector('video');
+        if (!vid) continue;
+        const rect = container.getBoundingClientRect();
+        if (rect.width < 320 || rect.height < 180) continue;
+        const lbl = container.querySelector('[data-a-target="video-ad-label"]');
+        const cd = container.querySelector('[data-a-target="video-ad-countdown"]');
+        const rawText = [lbl?.textContent?.trim(), cd?.textContent?.trim()].filter(Boolean).join(' · ')
+          || (el.textContent || '').trim().slice(0, 64);
+        return { container, video: vid, infoText: rawText };
+      }
+      return null;
+    }
+
+    function ensureCard(container, infoText) {
+      let card = container.querySelector('#__ferrum_tw_discreet_card');
+      if (!card) {
+        card = document.createElement('div');
+        card.id = '__ferrum_tw_discreet_card';
+        card.innerHTML = `
+          <div class="__ftw_pill">
+            <span class="__ftw_badge"><span class="__ftw_dot"></span>Modo Twitch Discreto</span>
+            <div class="__ftw_title">Anuncio reducido y silenciado</div>
+            <div class="__ftw_sub" id="__ftw_cd">El stream volverá automáticamente al terminar.</div>
+            <div class="__ftw_actions">
+              <button type="button" class="__ftw_btn" id="__ftw_mute_btn">Activar sonido</button>
+              <button type="button" class="__ftw_btn" id="__ftw_expand_btn">Ver normal</button>
+            </div>
+          </div>
+        `;
+        container.appendChild(card);
+        const muteBtn = card.querySelector('#__ftw_mute_btn');
+        const expandBtn = card.querySelector('#__ftw_expand_btn');
+        if (muteBtn) {
+          muteBtn.onclick = (e) => {
+            e.stopPropagation();
+            userUnmutedThisBreak = !userUnmutedThisBreak;
+            if (activeVideo) activeVideo.muted = !userUnmutedThisBreak;
+            muteBtn.textContent = userUnmutedThisBreak ? 'Silenciar' : 'Activar sonido';
+          };
+        }
+        if (expandBtn) {
+          expandBtn.onclick = (e) => {
+            e.stopPropagation();
+            userExpandedThisBreak = true;
+            if (activeContainer) activeContainer.classList.remove('__ferrum_tw_ad_active');
+            card.remove();
+          };
+        }
+      }
+      const cdEl = card.querySelector('#__ftw_cd');
+      if (cdEl) {
+        cdEl.textContent = infoText
+          ? `${infoText} · El stream volverá automáticamente.`
+          : 'Anuncio en esquina inferior derecha · volverá automáticamente.';
+      }
+      const muteBtn = card.querySelector('#__ftw_mute_btn');
+      if (muteBtn) {
+        muteBtn.textContent = userUnmutedThisBreak ? 'Silenciar' : 'Activar sonido';
+      }
+    }
+
+    function exitAdMode() {
+      if (activeContainer) {
+        activeContainer.classList.remove('__ferrum_tw_ad_active');
+        const card = activeContainer.querySelector('#__ferrum_tw_discreet_card');
+        if (card) card.remove();
+      }
+      document.querySelectorAll('.__ferrum_tw_ad_active').forEach(el => el.classList.remove('__ferrum_tw_ad_active'));
+      const orphan = document.getElementById('__ferrum_tw_discreet_card');
+      if (orphan) orphan.remove();
+      if (activeVideo && activeVideo.isConnected) {
+        try {
+          activeVideo.muted = savedMuted;
+          if (typeof savedVolume === 'number' && savedVolume >= 0 && savedVolume <= 1) {
+            activeVideo.volume = savedVolume;
+          }
+        } catch (_) {}
+      }
+      inAd = false;
+      missCount = 0;
+      activeContainer = null;
+      activeVideo = null;
+      userExpandedThisBreak = false;
+      userUnmutedThisBreak = false;
+    }
+
+    function tickTwitchDiscreet() {
+      if (window.__ferrumTwitchDiscreetDisabled || document.visibilityState !== 'visible') return;
+      const found = detectTwitchAd();
+      if (found) {
+        missCount = 0;
+        if (!inAd) {
+          inAd = true;
+          activeContainer = found.container;
+          activeVideo = found.video;
+          savedMuted = !!found.video.muted;
+          savedVolume = typeof found.video.volume === 'number' ? found.video.volume : 1;
+          userExpandedThisBreak = false;
+          userUnmutedThisBreak = false;
+        } else {
+          if (activeContainer && activeContainer !== found.container) {
+            activeContainer.classList.remove('__ferrum_tw_ad_active');
+            activeContainer.querySelector('#__ferrum_tw_discreet_card')?.remove();
+          }
+          activeContainer = found.container;
+          activeVideo = found.video;
+        }
+        if (!userUnmutedThisBreak && !found.video.muted) {
+          try { found.video.muted = true; } catch (_) {}
+        }
+        if (!userExpandedThisBreak && document.pictureInPictureElement !== found.video) {
+          found.container.classList.add('__ferrum_tw_ad_active');
+          ensureCard(found.container, found.infoText);
+        }
+      } else if (inAd) {
+        missCount += 1;
+        if (missCount >= 2) {
+          exitAdMode();
+        }
+      }
+    }
+
+    window.__ferrumSetTwitchDiscreet = function(enabled) {
+      window.__ferrumTwitchDiscreetDisabled = !enabled;
+      applyStyle('__ferrum_tw_discreet_style', TWITCH_DISCREET_CSS, !!enabled);
+      if (!enabled) {
+        if (twTimer) { clearInterval(twTimer); twTimer = null; }
+        exitAdMode();
+        return;
+      }
+      if (!twTimer) {
+        twTimer = setInterval(tickTwitchDiscreet, 450);
+      }
+      tickTwitchDiscreet();
+    };
+  } else {
+    window.__ferrumSetTwitchDiscreet = function() {};
+  }
+
   const boot = () => {
     if (!window.__ferrumCosmeticDisabled) applyStyle('__ferrum_cosmetic_style', COSMETIC_CSS, true);
     if (!window.__ferrumCookieBlockDisabled) applyStyle('__ferrum_cookie_style', COOKIE_BANNER_CSS, true);
+    if (IS_TWITCH && !window.__ferrumTwitchDiscreetDisabled) {
+      window.__ferrumSetTwitchDiscreet(true);
+    }
   };
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', boot, { once: true });
@@ -1382,6 +1736,20 @@ const SECURITY_MALWARE_DOMAINS: &[&str] = &[
     "onclkds.com",
     "deloplen.com",
     "dolohen.com",
+    "pushub.net",
+    "pushnami.com",
+    "notifpush.com",
+    "propu.sh",
+    "gloyah.net",
+    "o333o.com",
+    "jshosting.bid",
+    "minr.pw",
+    "coinnebula.com",
+    "reasedoper.pw",
+    "mataharirama.xyz",
+    "pussl48.com",
+    "trafredirect.com",
+    "adskeeper.co.uk",
 ];
 
 const AD_DOMAINS: &[&str] = &[
@@ -1755,6 +2123,8 @@ mod tests {
     fn blocks_ads_trackers_cryptominers_and_adblock_rules() {
         let dir = std::env::temp_dir().join("ferrum_ab_empty_test");
         let mut engine = AdBlockEngine::new(&BrowserSettings::default(), &dir);
+        assert!(engine.is_block_popups());
+        assert!(engine.is_twitch_discreet());
 
         assert_eq!(
             engine

@@ -362,7 +362,7 @@ impl BrowserApp {
             }
             let Some(wv) = &tab.webview else { return };
             let host = extract_host(&tab.url);
-            let (cosmetic_on, cookie_on, afp_on) = self
+            let (cosmetic_on, cookie_on, afp_on, twitch_on) = self
                 .adblock
                 .read()
                 .map(|e| {
@@ -374,13 +374,15 @@ impl BrowserApp {
                         e.is_enabled() && e.is_cosmetic_enabled() && allowed,
                         e.is_enabled() && e.is_cookie_banners_blocked() && allowed,
                         e.is_enabled() && e.is_anti_fingerprint() && allowed,
+                        e.is_enabled() && e.is_twitch_discreet() && allowed,
                     )
                 })
-                .unwrap_or((false, false, false));
+                .unwrap_or((false, false, false, false));
             let js = format!(
                 "window.__ferrumSetCosmetic && window.__ferrumSetCosmetic({cosmetic_on});\
                  window.__ferrumSetCookieBlock && window.__ferrumSetCookieBlock({cookie_on});\
-                 window.__ferrumSetAntiFp && window.__ferrumSetAntiFp({afp_on});"
+                 window.__ferrumSetAntiFp && window.__ferrumSetAntiFp({afp_on});\
+                 window.__ferrumSetTwitchDiscreet && window.__ferrumSetTwitchDiscreet({twitch_on});"
             );
             let _ = wv.evaluate_script(&js);
         }

@@ -7,10 +7,10 @@ use std::sync::{Arc, RwLock};
 use tao::event_loop::EventLoopProxy;
 use wry::WebView;
 
-use crate::adblock::AdBlockEngine;
+use crate::adblock::{AdBlockEngine, BlockCategory, BlockDecision};
 use crate::browser::{BrowserEvent, ContextMenuAction, ShortcutAction};
 use crate::extensions::ChromiumExtensionInfo;
-use crate::navigation::extract_host;
+use crate::navigation::{extract_host, is_dangerous_scheme};
 use crate::storage::{BrowserStorage, DownloadStatus, generate_id};
 use crate::ui::SiteCookieInfo;
 
@@ -53,15 +53,16 @@ pub fn attach_content_hooks(
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_4, ICoreWebView2_8,
-        ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2_22, ICoreWebView2Environment9,
+        ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_22,
+        ICoreWebView2Environment9, ICoreWebView2Profile6, ICoreWebView2Settings4,
     };
     use webview2_com::{
         BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
         ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
         DownloadStartingEventHandler, FaviconChangedEventHandler, HistoryChangedEventHandler,
         IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
-        SourceChangedEventHandler, StateChangedEventHandler, WebResourceRequestedEventHandler,
-        take_pwstr,
+        NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+        WebResourceRequestedEventHandler, take_pwstr,
     };
     use windows_core::{BOOL, HSTRING, Interface, PWSTR, w};
     use wry::WebViewExtWindows;
@@ -71,8 +72,100 @@ pub fn attach_content_hooks(
     let core = webview.webview();
     let env = webview.environment();
 
+    // 0. Native WebView2 security hardening:
+    //    - Disable Edge built-in password autosave so credentials stay exclusively inside Ferrum's Argon2id Vault
+    //    - Disable redundant Edge status bar (Ferrum renders its own isolated Shadow DOM link preview)
+    //    - Apply native local Chromium/Edge Tracking Prevention level matching Shield state
+    let shield_on = adblock.read().map(|e| e.is_enabled()).unwrap_or(true);
+    sync_tracking_prevention(webview, shield_on);
+    unsafe {
+        if let Ok(settings) = core.Settings() {
+            let _ = settings.SetIsStatusBarEnabled(false);
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+            }
+        }
+        if let Ok(core13) = core.cast::<ICoreWebView2_13>()
+            && let Ok(profile) = core13.Profile()
+            && let Ok(p6) = profile.cast::<ICoreWebView2Profile6>()
+        {
+            let _ = p6.SetIsPasswordAutosaveEnabled(false);
+        }
+    }
+
     unsafe {
         let mut token: i64 = 0;
+
+        // 0b. Native Popup Blocker & New Window Handler with IsUserInitiated + AdBlock check
+        let tab_id_pop = tab_id_cell.clone();
+        let tab_host_pop = tab_host.clone();
+        let adblock_pop = adblock.clone();
+        let proxy_pop = proxy.clone();
+        let _ = core.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let _ = args.SetHandled(true);
+                let uri = {
+                    let mut raw = PWSTR::null();
+                    if args.Uri(&mut raw).is_ok() {
+                        take_pwstr(raw)
+                    } else {
+                        String::new()
+                    }
+                };
+                if uri.is_empty() || uri == "about:blank" || is_dangerous_scheme(&uri) {
+                    return Ok(());
+                }
+
+                let mut is_user = BOOL::default();
+                let _ = args.IsUserInitiated(&mut is_user);
+                let user_initiated = is_user.as_bool();
+                let page_host = tab_host_pop.read().ok().and_then(|g| g.clone());
+                let target_host = extract_host(&uri).unwrap_or_else(|| "popup".to_string());
+
+                let blocked_decision = adblock_pop.read().ok().and_then(|engine| {
+                    if let Some(dec) =
+                        engine.check_request(&uri, page_host.as_deref(), "document", false)
+                    {
+                        return Some(dec);
+                    }
+                    let site_allowed = page_host
+                        .as_deref()
+                        .map(|h| engine.is_site_allowlisted(h))
+                        .unwrap_or(false);
+                    if engine.is_enabled()
+                        && engine.is_block_popups()
+                        && !user_initiated
+                        && !site_allowed
+                    {
+                        return Some(BlockDecision {
+                            domain: target_host.clone(),
+                            category: BlockCategory::Popup,
+                        });
+                    }
+                    None
+                });
+
+                if let Some(decision) = blocked_decision {
+                    let tab_id = tab_id_pop.load(Ordering::Relaxed);
+                    if tab_id > 0 {
+                        if let Ok(mut engine) = adblock_pop.write() {
+                            engine.record_blocked(tab_id, &uri, &decision);
+                        }
+                        let _ = proxy_pop.send_event(BrowserEvent::PopupBlocked {
+                            tab_id,
+                            host: decision.domain,
+                        });
+                    }
+                } else {
+                    let _ = proxy_pop.send_event(BrowserEvent::OpenNewTabUrl(uri));
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
 
         // 1. Real Chromium network-level ad, tracker, EasyList & malware interception
         let star = HSTRING::from("*");
@@ -1528,6 +1621,30 @@ pub fn stop_loading(webview: &WebView) {
 }
 
 #[cfg(target_os = "windows")]
+pub fn sync_tracking_prevention(webview: &WebView, enabled: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
+        COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE, ICoreWebView2_13, ICoreWebView2Profile3,
+    };
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    unsafe {
+        if let Ok(core13) = webview.webview().cast::<ICoreWebView2_13>()
+            && let Ok(profile) = core13.Profile()
+            && let Ok(p3) = profile.cast::<ICoreWebView2Profile3>()
+        {
+            let level = if enabled {
+                COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED
+            } else {
+                COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE
+            };
+            let _ = p3.SetPreferredTrackingPreventionLevel(level);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn set_muted(webview: &WebView, muted: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
     use windows_core::Interface;
@@ -1831,6 +1948,8 @@ pub fn go_forward(webview: &WebView) {
 pub fn stop_loading(webview: &WebView) {
     let _ = webview.evaluate_script("window.stop()");
 }
+#[cfg(not(target_os = "windows"))]
+pub fn sync_tracking_prevention(_webview: &WebView, _enabled: bool) {}
 #[cfg(not(target_os = "windows"))]
 pub fn set_muted(_webview: &WebView, _muted: bool) {}
 #[cfg(not(target_os = "windows"))]

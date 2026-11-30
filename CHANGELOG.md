@@ -2,6 +2,16 @@
 
 Todos los cambios notables de **Ferrum Browser** se documentan en este archivo.
 
+## [0.7.1] — 2026-11-30
+
+### Modo Twitch Discreto y endurecimiento de Seguridad
+- **Modo Twitch Discreto (`twitch.tv`):** detecta automáticamente los cortes de anuncios SSAI en el reproductor de Twitch, **silencia el anuncio automáticamente** (restaurando tu volumen y estado de silencio exactos al volver el stream), **reduce el video del anuncio a una mini-pantalla atenuada en la esquina inferior derecha** con una tarjeta Apple Obsidian limpia y contador en vivo (manteniendo el chat y controles accesibles + botones *Activar sonido* / *Ver normal*), y oculta banners promocionales independientes. Cero impacto de CPU/RAM fuera de `*.twitch.tv`.
+- **Bloqueador nativo de ventanas emergentes (Popups):** intercepta `NewWindowRequested` en WebView2 verificando `IsUserInitiated` + el motor `adblock-rust`, bloqueando popups no solicitados y publicitarios mientras permite enlaces e inicios de sesión iniciados por el usuario.
+- **Endurecimiento nativo de WebView2 (sin telemetría externa):** activa la Prevención de Rastreo local de WebView2 (`Balanced`), desactiva el guardado automático de contraseñas de Edge (`SetIsPasswordAutosaveEnabled(false)`) para que todas tus credenciales queden exclusivamente en la Bóveda cifrada Argon2id de Ferrum, y oculta la barra de estado redundante de Edge.
+- **Protección Anti-Phishing IDN (Punycode) y bloqueo de esquemas peligrosos:** detecta dominios internacionalizados `xn--` (ataques homógrafos) mostrando una alerta ámbar en el omnibox, popover del sitio y panel Escudo; bloquea navegaciones directas `javascript:`, `vbscript:` y `data:text/html`.
+- **Feed URLhaus Malware + Anti-Fingerprinting reforzado:** añade la lista comunitaria **URLhaus Malware** al motor local `adblock-rust`, amplía la lista interna anti-malware/mineros, normaliza `hardwareConcurrency`/`deviceMemory` y limpia atributos `a[ping]` de rastreo al hacer clic.
+- **Panel Escudo y Seguridad rediseñado:** nueva tarjeta superior de **Postura de seguridad** con puntuación en tiempo real, indicador TLS/HTTP/Punycode corregido y acceso rápido al Modo Twitch Discreto desde el candado de la barra al visitar Twitch.
+
 ## [0.7.0] — 2026-11-30
 
 ### Productividad, personalización y privacidad granular

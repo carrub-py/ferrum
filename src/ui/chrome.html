@@ -1081,10 +1081,27 @@
         omniHost.textContent = (active.host || active.display_url).replace(/^www\./, '');
       }
 
-      if (active.is_private) { secIcon.className = 'sec-icon private'; secIcon.innerHTML = SVG_PRIV; }
-      else if (active.is_internal) { secIcon.className = 'sec-icon'; secIcon.innerHTML = SVG_SEARCH; }
-      else if (active.display_url.startsWith('https://')) { secIcon.className = 'sec-icon secure'; secIcon.innerHTML = SVG_LOCK; }
-      else { secIcon.className = 'sec-icon insecure'; secIcon.innerHTML = SVG_WARN; }
+      if (active.is_punycode) {
+        secIcon.className = 'sec-icon insecure';
+        secIcon.innerHTML = SVG_WARN;
+        secIcon.title = 'Alerta anti-phishing: dominio internacionalizado Punycode (xn--)';
+      } else if (active.is_private) {
+        secIcon.className = 'sec-icon private';
+        secIcon.innerHTML = SVG_PRIV;
+        secIcon.title = 'Pestaña privada · Información del sitio';
+      } else if (active.is_internal) {
+        secIcon.className = 'sec-icon';
+        secIcon.innerHTML = SVG_SEARCH;
+        secIcon.title = 'Información del sitio';
+      } else if (active.display_url.startsWith('https://')) {
+        secIcon.className = 'sec-icon secure';
+        secIcon.innerHTML = SVG_LOCK;
+        secIcon.title = 'Conexión HTTPS segura · Clic para Escudo y permisos';
+      } else {
+        secIcon.className = 'sec-icon insecure';
+        secIcon.innerHTML = SVG_WARN;
+        secIcon.title = 'Conexión sin cifrado HTTPS · Clic para ver seguridad';
+      }
 
       const isWeb = !active.is_internal;
       btnKey.style.display = (isWeb && next.vault?.has_match_for_active) ? 'grid' : 'none';

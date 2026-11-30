@@ -73,6 +73,7 @@ pub struct TabSummary {
     pub blocked_count: u64,
     pub is_bookmarked: bool,
     pub is_internal: bool,
+    pub is_punycode: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +84,9 @@ pub struct ShieldSnapshot {
     pub block_cookie_banners: bool,
     pub anti_fingerprint: bool,
     pub strip_tracking_params: bool,
+    pub block_popups: bool,
+    pub twitch_discreet_ads: bool,
+    pub is_punycode: bool,
     pub has_community_lists: bool,
     pub updating_lists: bool,
     pub lists_updated_at: u64,
@@ -133,6 +137,9 @@ pub struct FindSnapshot {
 pub struct SiteInfoSnapshot {
     pub host: String,
     pub is_https: bool,
+    pub is_punycode: bool,
+    pub is_twitch: bool,
+    pub twitch_discreet_ads: bool,
     pub is_private: bool,
     pub shield_enabled: bool,
     pub site_allowlisted: bool,
@@ -515,6 +522,8 @@ pub enum IpcCommand {
     ToggleCookieBanners,
     ToggleAntiFingerprint,
     ToggleStripTracking,
+    ToggleBlockPopups,
+    ToggleTwitchDiscreet,
     StartElementPicker,
     RemoveCosmeticRule {
         host: String,

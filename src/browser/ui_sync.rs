@@ -79,7 +79,7 @@ impl BrowserApp {
             return None;
         }
         let host = extract_host(&tab.url)?;
-        let (shield_enabled, site_allowlisted, tab_blocked) = self
+        let (shield_enabled, site_allowlisted, tab_blocked, twitch_discreet_ads) = self
             .adblock
             .read()
             .map(|e| {
@@ -87,12 +87,18 @@ impl BrowserApp {
                     e.is_enabled(),
                     e.is_site_allowlisted(&host),
                     e.tab_blocked_count(tab.id),
+                    e.is_twitch_discreet(),
                 )
             })
-            .unwrap_or((true, false, 0));
+            .unwrap_or((true, false, 0, true));
+        let is_punycode = is_suspicious_punycode_host(&host);
+        let is_twitch = is_twitch_host(&host);
         Some(SiteInfoSnapshot {
             host,
             is_https: tab.url.starts_with("https://"),
+            is_punycode,
+            is_twitch,
+            twitch_discreet_ads,
             is_private: tab.is_private,
             shield_enabled,
             site_allowlisted,
@@ -215,7 +221,13 @@ impl BrowserApp {
                 let w = 316u32.min(win_w.saturating_sub(16));
                 let x =
                     (self.overlay_rect.0.round().max(8.0) as u32).min(win_w.saturating_sub(w + 8));
-                let h = 376u32.min(win_h.saturating_sub(top_y + 16));
+                let extra_h = self
+                    .build_site_info_snapshot()
+                    .map(|si| {
+                        (if si.is_punycode { 52 } else { 0 }) + (if si.is_twitch { 48 } else { 0 })
+                    })
+                    .unwrap_or(0);
+                let h = (376u32 + extra_h).min(win_h.saturating_sub(top_y + 16));
                 (x, w, h)
             }
         };
@@ -413,6 +425,10 @@ impl BrowserApp {
                     blocked_count: 0,
                     is_bookmarked: false,
                     is_internal: internal,
+                    is_punycode: extract_host(&tab.url)
+                        .as_deref()
+                        .map(is_suspicious_punycode_host)
+                        .unwrap_or(false),
                 }
             })
             .collect()
@@ -443,6 +459,12 @@ impl BrowserApp {
                     block_cookie_banners: engine.is_cookie_banners_blocked(),
                     anti_fingerprint: engine.is_anti_fingerprint(),
                     strip_tracking_params: self.storage.settings.strip_tracking_params,
+                    block_popups: engine.is_block_popups(),
+                    twitch_discreet_ads: engine.is_twitch_discreet(),
+                    is_punycode: active_host
+                        .as_deref()
+                        .map(is_suspicious_punycode_host)
+                        .unwrap_or(false),
                     has_community_lists: engine.has_community_lists(),
                     updating_lists: self.updating_lists,
                     lists_updated_at: self.storage.settings.filter_lists_updated_at,
@@ -468,6 +490,12 @@ impl BrowserApp {
                     block_cookie_banners: true,
                     anti_fingerprint: true,
                     strip_tracking_params: true,
+                    block_popups: true,
+                    twitch_discreet_ads: true,
+                    is_punycode: active_host
+                        .as_deref()
+                        .map(is_suspicious_punycode_host)
+                        .unwrap_or(false),
                     has_community_lists: false,
                     updating_lists: self.updating_lists,
                     lists_updated_at: self.storage.settings.filter_lists_updated_at,
@@ -524,6 +552,10 @@ impl BrowserApp {
                     blocked_count: tab_counts[i],
                     is_bookmarked: !internal && self.storage.is_bookmarked(&tab.url),
                     is_internal: internal,
+                    is_punycode: extract_host(&tab.url)
+                        .as_deref()
+                        .map(is_suspicious_punycode_host)
+                        .unwrap_or(false),
                 }
             })
             .collect();

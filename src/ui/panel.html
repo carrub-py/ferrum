@@ -194,8 +194,30 @@
   .tag.Analytics { background: rgba(100, 210, 255, 0.15); color: #90e0ff; }
   .tag.Social { background: rgba(191, 90, 242, 0.16); color: #e4b5ff; }
   .tag.Security { background: rgba(255, 45, 85, 0.22); color: #ff6b81; }
+  .tag.Popup { background: rgba(255, 159, 10, 0.2); color: #ffb340; }
   .tag.Custom { background: rgba(255, 255, 255, 0.12); color: #fff; }
   .tag.ok { background: rgba(48, 209, 88, 0.15); color: #7ee797; }
+  .tag.tw { background: rgba(191, 90, 242, 0.2); color: #e2b8ff; }
+
+  .sec-posture {
+    background: var(--group); border-radius: 12px; padding: 11px 13px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .sec-bar { width: 100%; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.08); overflow: hidden; }
+  .sec-bar-fill { height: 100%; border-radius: 99px; transition: width 220ms var(--ease); }
+  .sec-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .sec-pill {
+    font-size: 10.5px; color: rgba(255,255,255,0.72);
+    background: rgba(255,255,255,0.055); border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 999px; padding: 2px 8px; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .sec-pill .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--green); }
+  .sec-pill.warn .dot { background: var(--amber); }
+  .warn-box {
+    background: rgba(255, 159, 10, 0.13); border: 1px solid rgba(255, 159, 10, 0.34);
+    color: #ffd180; border-radius: 9px; padding: 8px 10px; font-size: 11.5px; line-height: 1.4;
+  }
 
   .dl-bar-wrap { width: 100%; height: 3px; border-radius: 99px; background: rgba(255,255,255,0.09); margin-top: 6px; overflow: hidden; }
   .dl-bar { height: 100%; background: var(--green); border-radius: 99px; transition: width 150ms linear; }
@@ -377,6 +399,8 @@
       { label: 'Traducir página actual al español', kbd: '', run: () => send({ cmd: 'translate_current_page' }) },
       { label: 'Modo Lectura sin distracciones', kbd: 'Alt+R', run: () => send({ cmd: 'toggle_reader_mode' }) },
       { label: 'Modo Oscuro OLED inteligente', kbd: 'Alt+D', run: () => send({ cmd: 'toggle_force_dark' }) },
+      { label: 'Alternar Modo Twitch Discreto', kbd: '', run: () => send({ cmd: 'toggle_twitch_discreet' }) },
+      { label: 'Alternar bloqueador de popups', kbd: '', run: () => send({ cmd: 'toggle_block_popups' }) },
       { label: 'Buscar texto en página', kbd: 'Ctrl+F', run: () => send({ cmd: 'open_find' }) },
       { label: 'Cambiar a Layout Compacto (1 fila Safari)', kbd: '', run: () => send({ cmd: 'set_layout_mode', mode: 'compact' }) },
       { label: 'Cambiar a Layout Vertical (estilo Arc)', kbd: '', run: () => send({ cmd: 'set_layout_mode', mode: 'vertical' }) },
@@ -446,10 +470,44 @@
       <option value="ask" ${v === 'ask' ? 'selected' : ''}>Preguntar</option>
       <option value="allow" ${v === 'allow' ? 'selected' : ''}>Permitir</option>
     `;
+    const activeTab = s.tabs.find(t => t.id === s.active_tab_id);
+    const isHttps = (activeTab?.display_url || '').startsWith('https://');
+    const checks = [
+      sh.enabled,
+      sh.https_only,
+      sh.anti_fingerprint,
+      sh.block_popups,
+      sh.strip_tracking_params,
+      sh.block_cookie_banners,
+      sh.cosmetic_enabled,
+    ];
+    const score = sh.enabled ? Math.round((checks.filter(Boolean).length / checks.length) * 100) : 0;
+    const levelLabel = !sh.enabled
+      ? 'Escudo pausado'
+      : score >= 85 ? 'Protección Máxima' : score >= 55 ? 'Protección Alta' : 'Protección Básica';
+    const levelColor = !sh.enabled ? '#ff453a' : score >= 85 ? '#30d158' : score >= 55 ? '#64d2ff' : '#ff9f0a';
+    const siteTag = sh.is_punycode
+      ? '<span class="tag Security">Punycode</span>'
+      : (isHttps ? '<span class="tag ok">TLS</span>' : '<span class="tag Ad">HTTP</span>');
+
     bodyEl.innerHTML = `
       <div class="page-head">
-        <h2 class="page-title">Escudo</h2>
+        <h2 class="page-title">Escudo y Seguridad</h2>
         <button class="switch ${sh.enabled ? 'on' : ''}" id="sw-global"></button>
+      </div>
+
+      <div class="sec-posture">
+        <div class="hstack" style="justify-content:space-between;">
+          <div class="row-title">${levelLabel}</div>
+          <span style="font-size:11.5px;font-weight:650;color:${levelColor};font-variant-numeric:tabular-nums;">${score}%</span>
+        </div>
+        <div class="sec-bar"><div class="sec-bar-fill" style="width:${score}%;background:${levelColor};"></div></div>
+        <div class="sec-pills">
+          <span class="sec-pill ${sh.enabled ? '' : 'warn'}"><span class="dot"></span>Anti-Rastreo Nativo</span>
+          <span class="sec-pill"><span class="dot"></span>Anti-Phishing IDN</span>
+          <span class="sec-pill"><span class="dot"></span>Bóveda Argon2id</span>
+          ${sh.twitch_discreet_ads ? '<span class="sec-pill"><span class="dot" style="background:#bf5af2"></span>Twitch Discreto</span>' : ''}
+        </div>
       </div>
 
       <div class="metrics">
@@ -461,12 +519,12 @@
       <div class="group group-pad">
         <div class="hstack" style="justify-content:space-between;margin-bottom:6px;">
           <div class="row-main">
-            <div class="row-title">Motor adblock-rust (EasyList + EasyPrivacy)</div>
-            <div class="row-sub">${sh.has_community_lists ? `${fmtNum(sh.rules_count)} reglas activas${sh.lists_updated_at ? ' · ' + fmtTime(sh.lists_updated_at) : ''}` : `${fmtNum(sh.rules_count)} reglas base (descarga +100.000 reglas)`}</div>
+            <div class="row-title">Motor adblock-rust + URLhaus Malware</div>
+            <div class="row-sub">${sh.has_community_lists ? `${fmtNum(sh.rules_count)} reglas activas${sh.lists_updated_at ? ' · ' + fmtTime(sh.lists_updated_at) : ''}` : `${fmtNum(sh.rules_count)} reglas base (EasyList + EasyPrivacy + URLhaus)`}</div>
           </div>
         </div>
         <button class="btn primary" style="width:100%" id="btn-upd-lists" ${sh.updating_lists ? 'disabled' : ''}>
-          ${sh.updating_lists ? 'Descargando y compilando listas...' : (sh.has_community_lists ? 'Actualizar listas comunitarias' : 'Descargar EasyList + EasyPrivacy + Cookies')}
+          ${sh.updating_lists ? 'Descargando y compilando listas...' : (sh.has_community_lists ? 'Actualizar listas comunitarias' : 'Descargar EasyList + EasyPrivacy + URLhaus')}
         </button>
       </div>
 
@@ -476,10 +534,11 @@
           <div class="hstack" style="justify-content:space-between;">
             <div class="row-main">
               <div class="row-title">${esc(sh.current_host)}</div>
-              <div class="row-sub">${(s.tabs.find(t => t.id === s.active_tab_id)?.display_url || '').startsWith('https://') ? 'Conexión HTTPS cifrada' : 'Conexión sin cifrado HTTPS'}</div>
+              <div class="row-sub">${sh.is_punycode ? 'Dominio internacionalizado (Punycode xn--)' : (isHttps ? 'Conexión HTTPS cifrada' : 'Conexión sin cifrado HTTPS')}</div>
             </div>
-            <span class="tag ok">TLS</span>
+            ${siteTag}
           </div>
+          ${sh.is_punycode ? '<div class="warn-box">Alerta anti-phishing: este dominio usa codificación Punycode (<code>xn--</code>), una técnica frecuente de suplantación visual. Verifica la dirección antes de iniciar sesión.</div>' : ''}
           <div class="hstack wrap">
             <button class="btn primary" style="flex:1" id="btn-picker">Selector de elementos</button>
             <button class="btn danger" id="btn-clr-cookies">Borrar cookies</button>
@@ -510,7 +569,7 @@
         ` : '<div class="empty" style="padding:12px;">Sin cookies registradas para este sitio.</div>'}
       ` : ''}
 
-      <div class="sec-lbl"><span>Protección</span></div>
+      <div class="sec-lbl"><span>Protección y privacidad</span></div>
       <div class="group">
         ${sh.current_host ? `
           <div class="g-row">
@@ -519,7 +578,15 @@
           </div>
         ` : ''}
         <div class="g-row">
-          <div class="row-main"><div class="row-title">HTTPS-Only</div><div class="row-sub">Actualiza conexiones HTTP a HTTPS</div></div>
+          <div class="row-main"><div class="row-title">Modo Twitch Discreto <span class="tag tw" style="margin-left:4px;">Twitch</span></div><div class="row-sub">Anuncios en pantalla chica (esquina) y auto-silencio</div></div>
+          <button class="switch ${sh.twitch_discreet_ads ? 'on' : ''}" id="sw-twitch"></button>
+        </div>
+        <div class="g-row">
+          <div class="row-main"><div class="row-title">Bloqueador de popups</div><div class="row-sub">Detiene ventanas emergentes no solicitadas y anuncios</div></div>
+          <button class="switch ${sh.block_popups ? 'on' : ''}" id="sw-popups"></button>
+        </div>
+        <div class="g-row">
+          <div class="row-main"><div class="row-title">HTTPS-Only</div><div class="row-sub">Actualiza conexiones HTTP a HTTPS automáticamente</div></div>
           <button class="switch ${sh.https_only ? 'on' : ''}" id="sw-https"></button>
         </div>
         <div class="g-row">
@@ -527,15 +594,15 @@
           <button class="switch ${sh.block_cookie_banners ? 'on' : ''}" id="sw-cookies"></button>
         </div>
         <div class="g-row">
-          <div class="row-main"><div class="row-title">Anti-Fingerprinting y GPC</div><div class="row-sub">Global Privacy Control y bloqueo de beacons</div></div>
+          <div class="row-main"><div class="row-title">Anti-Fingerprinting y GPC</div><div class="row-sub">GPC, hardware normalizado, anti-beacon y anti-ping</div></div>
           <button class="switch ${sh.anti_fingerprint ? 'on' : ''}" id="sw-afp"></button>
         </div>
         <div class="g-row">
-          <div class="row-main"><div class="row-title">Ocultamiento cosmético</div><div class="row-sub">Colapsa espacios vacíos de anuncios</div></div>
+          <div class="row-main"><div class="row-title">Ocultamiento cosmético</div><div class="row-sub">Colapsa espacios vacíos y banners de anuncios</div></div>
           <button class="switch ${sh.cosmetic_enabled ? 'on' : ''}" id="sw-cosmetic"></button>
         </div>
         <div class="g-row">
-          <div class="row-main"><div class="row-title">Limpiar rastreo en URLs</div><div class="row-sub">Elimina utm_*, fbclid y gclid</div></div>
+          <div class="row-main"><div class="row-title">Limpiar rastreo en URLs</div><div class="row-sub">Elimina utm_*, fbclid, gclid y enlaces peligrosos</div></div>
           <button class="switch ${sh.strip_tracking_params ? 'on' : ''}" id="sw-strip"></button>
         </div>
       </div>
@@ -583,6 +650,8 @@
     });
     bodyEl.querySelectorAll('[data-rm-cos]').forEach(b => b.onclick = () => send({ cmd: 'remove_cosmetic_rule', host: sh.current_host || '', selector: b.dataset.rmCos }));
     document.getElementById('sw-site')?.addEventListener('click', () => send({ cmd: 'toggle_site_allowlist', host: sh.current_host }));
+    document.getElementById('sw-twitch').onclick = () => send({ cmd: 'toggle_twitch_discreet' });
+    document.getElementById('sw-popups').onclick = () => send({ cmd: 'toggle_block_popups' });
     document.getElementById('sw-https').onclick = () => send({ cmd: 'toggle_https_only' });
     document.getElementById('sw-cookies').onclick = () => send({ cmd: 'toggle_cookie_banners' });
     document.getElementById('sw-afp').onclick = () => send({ cmd: 'toggle_anti_fingerprint' });
@@ -1544,6 +1613,8 @@
       s.newtab_style || '',
       s.site_cookies_host || '',
       s.site_cookies?.length || 0,
+      s.shield?.block_popups ? '1' : '0',
+      s.shield?.twitch_discreet_ads ? '1' : '0',
       (s.bookmarks || []).map(b => b.id + ':' + (b.folder || '') + ':' + b.title).join(','),
     ].join('|');
   }

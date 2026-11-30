@@ -124,6 +124,11 @@
   }
   .si-foot { display: flex; gap: 6px; flex-shrink: 0; }
   .si-foot .si-btn { flex: 1; height: 28px; }
+  .si-warn-box {
+    background: rgba(255, 159, 10, 0.14); border: 1px solid rgba(255, 159, 10, 0.34);
+    color: #ffd180; border-radius: 9px; padding: 7px 9px; font-size: 11px; line-height: 1.38;
+    flex-shrink: 0;
+  }
 </style>
 </head>
 <body>
@@ -151,10 +156,13 @@
       <option value="allow" ${v === 'allow' ? 'selected' : ''}>Permitir</option>
     `;
     const shieldOn = si.shield_enabled && !si.site_allowlisted;
-    const lockCls = si.is_private ? 'priv' : (si.is_https ? '' : 'warn');
-    const lockSvg = si.is_https
+    const lockCls = si.is_punycode ? 'warn' : (si.is_private ? 'priv' : (si.is_https ? '' : 'warn'));
+    const lockSvg = (si.is_https && !si.is_punycode)
       ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
       : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+    const subLabel = si.is_punycode
+      ? 'Alerta: dominio Punycode (xn--)'
+      : (si.is_https ? 'Conexión HTTPS cifrada' : 'Conexión sin cifrado HTTPS');
 
     listEl.innerHTML = `
       <div class="si-head">
@@ -162,13 +170,15 @@
           <div class="si-lock ${lockCls}">${lockSvg}</div>
           <div class="main">
             <div class="si-host">${esc(si.host)}</div>
-            <div class="si-sub">${si.is_https ? 'Conexión HTTPS cifrada' : 'Conexión sin cifrado HTTPS'}${si.is_private ? ' · Privada' : ''}</div>
+            <div class="si-sub">${subLabel}${si.is_private ? ' · Privada' : ''}</div>
           </div>
         </div>
         <button class="si-x" id="si-close" title="Cerrar (Esc)">
           <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
         </button>
       </div>
+
+      ${si.is_punycode ? '<div class="si-warn-box">Posible suplantación IDN (Punycode). Verifica el dominio real antes de ingresar contraseñas.</div>' : ''}
 
       <div class="si-box">
         <div class="si-row">
@@ -178,6 +188,15 @@
           </div>
           <button class="sw ${shieldOn ? 'on' : ''}" id="si-shield"></button>
         </div>
+        ${si.is_twitch ? `
+        <div class="si-row">
+          <div class="main">
+            <div class="si-lbl">Modo Twitch Discreto</div>
+            <div class="si-desc">Mini-pantalla en esquina + silencio en anuncios</div>
+          </div>
+          <button class="sw ${si.twitch_discreet_ads ? 'on' : ''}" id="si-twitch"></button>
+        </div>
+        ` : ''}
         <div class="si-row">
           <div class="si-lbl">Vista y zoom</div>
           <div class="si-tools">
@@ -208,6 +227,7 @@
       if (!si.shield_enabled) send({ cmd: 'toggle_shield_global' });
       else send({ cmd: 'toggle_site_allowlist', host: si.host });
     };
+    document.getElementById('si-twitch')?.addEventListener('click', () => send({ cmd: 'toggle_twitch_discreet' }));
     document.getElementById('si-zout').onclick = () => send({ cmd: 'zoom_out' });
     document.getElementById('si-zres').onclick = () => send({ cmd: 'zoom_reset' });
     document.getElementById('si-zin').onclick = () => send({ cmd: 'zoom_in' });

@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 use http::Response;
 use tao::event_loop::EventLoopProxy;
 use tao::window::{Fullscreen, Window};
+#[cfg(not(target_os = "windows"))]
+use wry::NewWindowResponse;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
-    NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, Rect, Theme, WebContext,
-    WebView, WebViewBuilder,
+    PageLoadEvent, PermissionKind, PermissionResponse, Rect, Theme, WebContext, WebView,
+    WebViewBuilder,
 };
 
 #[cfg(target_os = "windows")]
@@ -36,9 +38,9 @@ use crate::extensions::{ChromiumExtensionInfo, UserScriptStore};
 use crate::importer::{DetectedBrowser, detect_browsers, read_chromium_bookmarks};
 use crate::navigation::{
     INTERNAL_NEWTAB_DISPLAY, INTERNAL_NEWTAB_URL, INTERNAL_ORIGIN_PREFIX, INTERNAL_PROTOCOL,
-    SearchEngine, extract_host, is_internal_url, percent_encode_query,
-    resolve_omnibox_input_with_custom, sanitize_navigation_url, strip_tracking_params,
-    to_display_url,
+    SearchEngine, extract_host, is_dangerous_scheme, is_internal_url, is_suspicious_punycode_host,
+    is_twitch_host, percent_encode_query, resolve_omnibox_input_with_custom,
+    sanitize_navigation_url, strip_tracking_params, to_display_url,
 };
 use crate::os_integration::{
     MemoryStats, backups_dir, create_pwa_desktop_shortcut, create_windows_shortcuts,
@@ -184,6 +186,10 @@ pub enum BrowserEvent {
     },
     RequestBlocked {
         tab_id: u64,
+    },
+    PopupBlocked {
+        tab_id: u64,
+        host: String,
     },
     FindResult {
         current: usize,
@@ -1047,6 +1053,9 @@ impl BrowserApp {
                     return;
                 }
                 for url in urls {
+                    if is_dangerous_scheme(&url) {
+                        continue;
+                    }
                     let clean = sanitize_navigation_url(
                         &url,
                         self.storage.settings.https_only,
@@ -1088,6 +1097,7 @@ impl BrowserApp {
                     cosmetic_on: bool,
                     cookie_on: bool,
                     afp_on: bool,
+                    twitch_on: bool,
                     extra_css: Option<String>,
                     user_cosmetic: Option<String>,
                     host: Option<String>,
@@ -1151,7 +1161,7 @@ impl BrowserApp {
                         if !tab.is_private && !is_internal_url(&tab.url) {
                             record_history_pair = Some((tab.url.clone(), tab.title.clone()));
                         }
-                        let (cosmetic_on, cookie_on, afp_on, extra_css) = self
+                        let (cosmetic_on, cookie_on, afp_on, twitch_on, extra_css) = self
                             .adblock
                             .read()
                             .map(|e| {
@@ -1162,14 +1172,15 @@ impl BrowserApp {
                                 let cos = e.is_enabled() && e.is_cosmetic_enabled() && allowed;
                                 let ck = e.is_enabled() && e.is_cookie_banners_blocked() && allowed;
                                 let afp = e.is_enabled() && e.is_anti_fingerprint() && allowed;
+                                let tw = e.is_enabled() && e.is_twitch_discreet() && allowed;
                                 let extra = if cos {
                                     e.url_cosmetic_css(&url, host.as_deref())
                                 } else {
                                     None
                                 };
-                                (cos, ck, afp, extra)
+                                (cos, ck, afp, tw, extra)
                             })
-                            .unwrap_or((false, false, false, None));
+                            .unwrap_or((false, false, false, false, None));
 
                         let user_cosmetic = host
                             .as_deref()
@@ -1180,6 +1191,7 @@ impl BrowserApp {
                             cosmetic_on,
                             cookie_on,
                             afp_on,
+                            twitch_on,
                             extra_css,
                             user_cosmetic,
                             host: host.clone(),
@@ -1192,6 +1204,7 @@ impl BrowserApp {
                     cosmetic_on,
                     cookie_on,
                     afp_on,
+                    twitch_on,
                     extra_css,
                     user_cosmetic: user_cos,
                     host: host_opt,
@@ -1201,7 +1214,8 @@ impl BrowserApp {
                     let mut js = format!(
                         "window.__ferrumSetCosmetic && window.__ferrumSetCosmetic({cosmetic_on});\
                          window.__ferrumSetCookieBlock && window.__ferrumSetCookieBlock({cookie_on});\
-                         window.__ferrumSetAntiFp && window.__ferrumSetAntiFp({afp_on});"
+                         window.__ferrumSetAntiFp && window.__ferrumSetAntiFp({afp_on});\
+                         window.__ferrumSetTwitchDiscreet && window.__ferrumSetTwitchDiscreet({twitch_on});"
                     );
                     if let Some(css) = extra_css
                         && let Ok(css_json) = serde_json::to_string(&css)
@@ -1292,6 +1306,11 @@ impl BrowserApp {
             BrowserEvent::RequestBlocked { tab_id } => {
                 if tab_id == self.active_tab_id || self.split_tab_id == Some(tab_id) {
                     self.ui_dirty = true;
+                }
+            }
+            BrowserEvent::PopupBlocked { tab_id, host } => {
+                if tab_id == self.active_tab_id || self.split_tab_id == Some(tab_id) {
+                    self.show_toast(format!("Ventana emergente bloqueada ({host})"));
                 }
             }
             BrowserEvent::FindResult { current, total } => {
@@ -1496,6 +1515,10 @@ impl BrowserApp {
                 self.set_fullscreen(fs);
             }
             BrowserEvent::OpenNewTabUrl(url) => {
+                if is_dangerous_scheme(&url) {
+                    self.show_toast("Esquema de URL peligroso bloqueado");
+                    return;
+                }
                 let clean = sanitize_navigation_url(
                     &url,
                     self.storage.settings.https_only,

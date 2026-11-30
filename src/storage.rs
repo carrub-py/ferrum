@@ -176,6 +176,10 @@ pub struct BrowserSettings {
     pub block_cookie_banners: bool,
     pub anti_fingerprint: bool,
     pub strip_tracking_params: bool,
+    #[serde(default = "default_true")]
+    pub block_popups: bool,
+    #[serde(default = "default_true")]
+    pub twitch_discreet_ads: bool,
     pub filter_lists_updated_at: u64,
     pub filter_lists_rules_count: usize,
     pub permissions: PermissionSettings,
@@ -228,6 +232,8 @@ impl Default for BrowserSettings {
             block_cookie_banners: true,
             anti_fingerprint: true,
             strip_tracking_params: true,
+            block_popups: true,
+            twitch_discreet_ads: true,
             filter_lists_updated_at: 0,
             filter_lists_rules_count: 0,
             permissions: PermissionSettings::default(),

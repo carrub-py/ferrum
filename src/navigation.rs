@@ -92,6 +92,28 @@ pub fn extract_host(raw: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
+/// Returns true for dangerous script-execution or HTML-injection schemes that should
+/// never be navigated to directly from external links, popups, or the omnibox.
+pub fn is_dangerous_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:text/html")
+        || lower.starts_with("data:application/xhtml")
+}
+
+/// Detects Internationalized Domain Name (IDN) Punycode labels (`xn--...`) commonly
+/// abused in homograph phishing attacks (e.g., Cyrillic lookalikes for `apple.com`).
+pub fn is_suspicious_punycode_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower.split('.').any(|label| label.starts_with("xn--"))
+}
+
+pub fn is_twitch_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "twitch.tv" || lower.ends_with(".twitch.tv")
+}
+
 pub fn is_local_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     h == "localhost"
@@ -196,7 +218,7 @@ pub fn sanitize_navigation_url(raw_url: &str, https_only: bool, strip_trackers: 
 /// Resolve a CLI argument (URL or local `.html`/`.pdf`/image file path) to a navigable URL.
 pub fn resolve_cli_target(arg: &str, https_only: bool, strip_trackers: bool) -> Option<String> {
     let trimmed = arg.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    if trimmed.is_empty() || trimmed.starts_with('-') || is_dangerous_scheme(trimmed) {
         return None;
     }
     if trimmed.starts_with("http://")
@@ -317,6 +339,10 @@ pub fn resolve_omnibox_input_with_custom(
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return INTERNAL_NEWTAB_URL.to_string();
+    }
+
+    if is_dangerous_scheme(trimmed) {
+        return engine.search_url(trimmed);
     }
 
     if trimmed.eq_ignore_ascii_case("ferrum://newtab")
@@ -471,5 +497,30 @@ mod tests {
             resolve_omnibox_input("!npm vite", SearchEngine::DuckDuckGo, true, true),
             "https://www.npmjs.com/search?q=vite"
         );
+    }
+
+    #[test]
+    fn blocks_dangerous_schemes_and_detects_punycode_and_twitch() {
+        assert!(is_dangerous_scheme("javascript:alert(1)"));
+        assert!(is_dangerous_scheme("  JAVASCRIPT:void(0)"));
+        assert!(is_dangerous_scheme("vbscript:msgbox(1)"));
+        assert!(is_dangerous_scheme(
+            "data:text/html,<script>alert(1)</script>"
+        ));
+        assert!(!is_dangerous_scheme("https://example.com"));
+        assert!(resolve_cli_target("javascript:alert(1)", true, true).is_none());
+        assert!(
+            resolve_omnibox_input("javascript:alert(1)", SearchEngine::DuckDuckGo, true, true)
+                .starts_with("https://duckduckgo.com/?q=")
+        );
+
+        assert!(is_suspicious_punycode_host("xn--80ak6aa92e.com"));
+        assert!(is_suspicious_punycode_host("login.xn--pple-43d.com"));
+        assert!(!is_suspicious_punycode_host("apple.com"));
+
+        assert!(is_twitch_host("twitch.tv"));
+        assert!(is_twitch_host("www.twitch.tv"));
+        assert!(is_twitch_host("m.twitch.tv"));
+        assert!(!is_twitch_host("not-twitch.tv"));
     }
 }

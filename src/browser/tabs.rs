@@ -174,6 +174,7 @@ impl BrowserApp {
     ) -> wry::Result<WebView> {
         let proxy_title = self.proxy.clone();
         let proxy_load = self.proxy.clone();
+        #[cfg(not(target_os = "windows"))]
         let proxy_newwin = self.proxy.clone();
         let proxy_ipc = self.proxy.clone();
         let tid_title = tab_id_cell.clone();
@@ -247,17 +248,14 @@ impl BrowserApp {
                 }
             })
             .with_navigation_handler(move |url| {
+                if is_dangerous_scheme(&url) {
+                    return false;
+                }
                 let display = to_display_url(&url);
                 if let Ok(mut cell) = host_cell_nav.write() {
                     *cell = extract_host(&display);
                 }
                 true
-            })
-            .with_new_window_req_handler(move |url, _features| {
-                if !url.is_empty() && url != "about:blank" {
-                    let _ = proxy_newwin.send_event(BrowserEvent::OpenNewTabUrl(url));
-                }
-                NewWindowResponse::Deny
             })
             .with_ipc_handler(move |req| {
                 let origin = req.uri().to_string();
@@ -304,6 +302,14 @@ impl BrowserApp {
                 }
             })
             .with_url(initial_url);
+
+        #[cfg(not(target_os = "windows"))]
+        let builder = builder.with_new_window_req_handler(move |url, _features| {
+            if !url.is_empty() && url != "about:blank" && !is_dangerous_scheme(&url) {
+                let _ = proxy_newwin.send_event(BrowserEvent::OpenNewTabUrl(url));
+            }
+            NewWindowResponse::Deny
+        });
 
         #[cfg(target_os = "windows")]
         let builder = {
