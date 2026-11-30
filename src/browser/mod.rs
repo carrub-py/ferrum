@@ -28,7 +28,10 @@ use wry::{
 #[cfg(target_os = "windows")]
 use wry::{MemoryUsageLevel, ScrollBarStyle, WebViewBuilderExtWindows, WebViewExtWindows};
 
-use crate::adblock::{AdBlockEngine, build_page_init_script, download_and_compile_filter_lists};
+use crate::adblock::{
+    AdBlockEngine, PrivacyAnalyticsSnapshot, build_page_init_script,
+    download_and_compile_filter_lists,
+};
 use crate::autocomplete::{
     OmniboxSuggestion, SuggestionKind, build_suggestions, fetch_web_suggestions,
 };
@@ -43,11 +46,12 @@ use crate::navigation::{
     sanitize_navigation_url, strip_tracking_params, to_display_url,
 };
 use crate::os_integration::{
-    MemoryStats, backups_dir, create_pwa_desktop_shortcut, create_windows_shortcuts,
-    is_registered_in_windows, register_as_windows_browser, sample_browser_memory,
-    spawn_new_browser_window, spawn_pwa_window,
+    MemoryStats, backups_dir, create_profile_desktop_shortcut, create_pwa_desktop_shortcut,
+    create_windows_shortcuts, is_registered_in_windows, register_as_windows_browser,
+    sample_browser_memory, spawn_new_browser_window, spawn_profile_window, spawn_pwa_window,
 };
-use crate::single_instance::try_forward_to_running_instance;
+use crate::profiles::{DEFAULT_PROFILE_ID, ProfileStore, shared_filters_dir};
+use crate::single_instance::try_forward_to_running_instance_for;
 use crate::storage::{
     BrowserStorage, DownloadStatus, LayoutMode, PermissionMode, PermissionSettings, SavedTab,
     SessionData, TabGroup, generate_id, unix_now,
@@ -89,12 +93,14 @@ const WEBVIEW_BROWSER_ARGS: &str = "--process-per-site --disable-features=msWebO
 #[derive(Debug, Clone)]
 pub enum AppLaunchMode {
     Normal {
+        profile_id: String,
         restore_session: bool,
         cli_urls: Vec<String>,
         smoke_test: bool,
         ephemeral_test: bool,
     },
     Pwa {
+        profile_id: String,
         url: String,
         title: Option<String>,
     },
@@ -315,6 +321,8 @@ pub struct BrowserApp {
     shared_env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
     is_pwa_mode: bool,
     pwa_title: Option<String>,
+    profile_id: String,
+    profile_store: ProfileStore,
     smoke_test: bool,
     ephemeral_test: bool,
     bridge_nonce: Arc<String>,
@@ -372,6 +380,8 @@ pub struct BrowserApp {
     site_cookies: Vec<SiteCookieInfo>,
     sync_busy: bool,
     sync_status: Option<String>,
+    sync_dirty_since: Option<Instant>,
+    last_auto_push_at: Option<Instant>,
     recovered_from_crash: bool,
     crash_reports_count: usize,
     live_query_seq: u64,
@@ -387,21 +397,33 @@ impl BrowserApp {
         proxy: EventLoopProxy<BrowserEvent>,
         launch_mode: AppLaunchMode,
     ) -> wry::Result<Self> {
-        let storage = BrowserStorage::load();
-        let profile_dir = storage.webview_profile_dir();
-        let filters_dir = storage.filters_dir();
-        let extensions_dir = storage.extensions_dir();
-        let data_dir = storage.data_dir();
-        let mut web_context = WebContext::new(Some(profile_dir));
-
-        let (is_pwa_mode, pwa_title, smoke_test, ephemeral_test) = match &launch_mode {
-            AppLaunchMode::Pwa { title, .. } => (true, title.clone(), false, false),
+        let (profile_id, is_pwa_mode, pwa_title, smoke_test, ephemeral_test) = match &launch_mode {
+            AppLaunchMode::Pwa {
+                profile_id, title, ..
+            } => (profile_id.clone(), true, title.clone(), false, false),
             AppLaunchMode::Normal {
+                profile_id,
                 smoke_test,
                 ephemeral_test,
                 ..
-            } => (false, None, *smoke_test, *ephemeral_test),
+            } => (
+                profile_id.clone(),
+                false,
+                None,
+                *smoke_test,
+                *ephemeral_test,
+            ),
         };
+
+        let mut profile_store = ProfileStore::load();
+        profile_store.ensure_registered(&profile_id);
+
+        let storage = BrowserStorage::load_for_profile(&profile_id);
+        let profile_dir = storage.webview_profile_dir();
+        let filters_dir = shared_filters_dir();
+        let extensions_dir = storage.extensions_dir();
+        let data_dir = storage.data_dir();
+        let mut web_context = WebContext::new(Some(profile_dir));
 
         let bridge_nonce = Arc::new(generate_bridge_nonce());
         let page_init_script = build_page_init_script(&bridge_nonce);
@@ -632,6 +654,8 @@ impl BrowserApp {
             shared_env,
             is_pwa_mode,
             pwa_title,
+            profile_id,
+            profile_store,
             smoke_test,
             ephemeral_test,
             bridge_nonce,
@@ -695,6 +719,8 @@ impl BrowserApp {
             site_cookies: Vec::new(),
             sync_busy: false,
             sync_status: None,
+            sync_dirty_since: None,
+            last_auto_push_at: None,
             recovered_from_crash,
             crash_reports_count,
             live_query_seq: 0,
@@ -968,6 +994,20 @@ impl BrowserApp {
         {
             self.generated_password = None;
             self.show_toast("Bóveda bloqueada automáticamente por inactividad");
+        }
+        // Smart debounced background Auto-Push for E2EE Gist Sync
+        if !self.is_pwa_mode
+            && !self.ephemeral_test
+            && self.storage.settings.gist_auto_sync
+            && !self.sync_busy
+            && let Some(since) = self.sync_dirty_since
+            && since.elapsed() >= Duration::from_secs(20)
+            && self
+                .last_auto_push_at
+                .map(|t| t.elapsed() >= Duration::from_secs(60))
+                .unwrap_or(true)
+        {
+            self.start_auto_gist_sync_push();
         }
     }
 
@@ -1541,7 +1581,7 @@ impl BrowserApp {
             BrowserEvent::StartupUpdateCheck => {
                 if !self.is_pwa_mode && !self.ephemeral_test {
                     self.start_update_check(true);
-                    // Silently auto-refresh community EasyList/EasyPrivacy filters if > 7 days old
+                    // Silently auto-refresh shared EasyList/EasyPrivacy/URLhaus filters if > 7 days old
                     let last = self.storage.settings.filter_lists_updated_at;
                     let week_secs = 7 * 24 * 3600;
                     if last > 0
@@ -1549,12 +1589,20 @@ impl BrowserApp {
                         && !self.updating_lists
                     {
                         self.updating_lists = true;
-                        let filters_dir = self.storage.filters_dir();
+                        let filters_dir = shared_filters_dir();
                         let proxy = self.proxy.clone();
                         std::thread::spawn(move || {
                             let res = download_and_compile_filter_lists(filters_dir);
                             let _ = proxy.send_event(BrowserEvent::FilterListsUpdated(res));
                         });
+                    }
+                    // Automatic background E2EE Gist Pull on startup if configured
+                    if self.storage.settings.gist_auto_sync
+                        && self.storage.settings.gist_token_dpapi.is_some()
+                        && self.storage.settings.gist_passphrase_dpapi.is_some()
+                        && self.storage.settings.gist_sync_id.is_some()
+                    {
+                        self.start_auto_gist_sync_pull();
                     }
                 }
             }
@@ -1630,15 +1678,27 @@ impl BrowserApp {
                 self.sync_busy = false;
                 match result {
                     Ok(res) => {
-                        self.storage
-                            .record_gist_synced(res.gist_id.clone(), res.synced_at);
+                        self.sync_dirty_since = None;
+                        self.last_auto_push_at = Some(Instant::now());
+                        self.storage.record_gist_synced(
+                            res.gist_id.clone(),
+                            res.synced_at,
+                            res.remote_updated_at,
+                        );
                         self.sync_status = Some(format!(
-                            "Subido cifrado E2EE al Gist privado ({})",
+                            "{} al Gist privado ({})",
+                            if res.silent {
+                                "Auto-sincronizado E2EE"
+                            } else {
+                                "Subido cifrado E2EE"
+                            },
                             &res.gist_id[..res.gist_id.len().min(10)]
                         ));
-                        self.show_toast(
-                            "Sincronización E2EE completada (Gist privado actualizado)",
-                        );
+                        if !res.silent {
+                            self.show_toast(
+                                "Sincronización E2EE completada (Gist privado actualizado)",
+                            );
+                        }
                     }
                     Err(err) => {
                         self.sync_status = Some(err.clone());
@@ -1651,20 +1711,47 @@ impl BrowserApp {
                 self.sync_busy = false;
                 match result {
                     Ok(res) => {
-                        self.storage.reload_from_disk();
-                        self.storage.settings.gist_last_sync = res.synced_at;
-                        self.storage.save_settings();
-                        self.userscripts.reload();
-                        self.vault.lock();
-                        self.relayout();
-                        self.sync_status = Some(format!(
-                            "Descargados y descifrados {} módulos desde Gist privado",
-                            res.restored_files
-                        ));
-                        self.show_toast(format!(
-                            "Datos sincronizados desde GitHub Gist ({} módulos)",
-                            res.restored_files
-                        ));
+                        if res.already_up_to_date {
+                            self.sync_status =
+                                Some("Sincronizado E2EE (sin cambios remotos)".into());
+                        } else {
+                            // Preserve machine-bound Windows DPAPI credentials & auto-sync flag across pull!
+                            let local_tok = self.storage.settings.gist_token_dpapi.clone();
+                            let local_pass = self.storage.settings.gist_passphrase_dpapi.clone();
+                            let local_auto = self.storage.settings.gist_auto_sync;
+                            let local_gid = self.storage.settings.gist_sync_id.clone();
+
+                            self.storage.reload_from_disk();
+                            self.storage.settings.gist_token_dpapi = local_tok;
+                            self.storage.settings.gist_passphrase_dpapi = local_pass;
+                            self.storage.settings.gist_auto_sync = local_auto;
+                            if self.storage.settings.gist_sync_id.is_none() {
+                                self.storage.settings.gist_sync_id = local_gid;
+                            }
+                            self.storage.settings.gist_last_sync = res.synced_at;
+                            if res.remote_updated_at.is_some() {
+                                self.storage.settings.gist_remote_updated_at =
+                                    res.remote_updated_at;
+                            }
+                            self.storage.save_settings();
+                            self.userscripts.reload();
+                            self.vault.lock();
+                            self.sync_dirty_since = None;
+                            self.relayout();
+                            self.sync_status = Some(format!(
+                                "{} {} módulos desde Gist privado",
+                                if res.silent {
+                                    "Auto-actualizados"
+                                } else {
+                                    "Descargados y descifrados"
+                                },
+                                res.restored_files
+                            ));
+                            self.show_toast(format!(
+                                "Datos sincronizados desde GitHub Gist ({} módulos)",
+                                res.restored_files
+                            ));
+                        }
                     }
                     Err(err) => {
                         self.sync_status = Some(err.clone());

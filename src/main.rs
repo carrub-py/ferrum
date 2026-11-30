@@ -10,6 +10,7 @@ mod extensions;
 mod importer;
 mod navigation;
 mod os_integration;
+mod profiles;
 mod single_instance;
 mod storage;
 mod sync;
@@ -47,10 +48,14 @@ fn main() -> wry::Result<()> {
         updater::cleanup_old_binary_on_startup();
     }
 
-    let crash_data_dir = dirs::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("FerrumBrowser");
-    crash::install_panic_hook(crash_data_dir, smoke_test || stress_test);
+    let profile_id = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--profile="))
+        .map(|s| profiles::sanitize_profile_id(s.trim_matches('"')))
+        .unwrap_or_else(|| profiles::DEFAULT_PROFILE_ID.to_string());
+    let profile_dir = profiles::profile_data_dir(&profile_id);
+
+    crash::install_panic_hook(profile_dir.clone(), smoke_test || stress_test);
 
     let app_url = args
         .iter()
@@ -68,13 +73,13 @@ fn main() -> wry::Result<()> {
         .filter_map(|arg| resolve_cli_target(arg, true, true))
         .collect();
 
-    // Single-Instance IPC handoff: if another Ferrum main window is already running,
-    // forward CLI URLs/files to it as new tabs and focus it, then exit cleanly!
+    // Single-Instance IPC handoff per profile: if this profile already has a running window,
+    // forward CLI URLs/files to it and focus it; different profiles run side-by-side!
     if !smoke_test
         && !stress_test
         && !new_window
         && app_url.is_none()
-        && single_instance::try_forward_to_running_instance(&cli_urls)
+        && single_instance::try_forward_to_running_instance_for(&profile_dir, &cli_urls)
     {
         return Ok(());
     }
@@ -84,7 +89,7 @@ fn main() -> wry::Result<()> {
 
     let _single_instance_guard = if !smoke_test && !stress_test && !new_window && app_url.is_none()
     {
-        single_instance::start_listener(proxy.clone())
+        single_instance::start_listener_for(&profile_dir, proxy.clone())
     } else {
         None
     };
@@ -123,11 +128,13 @@ fn main() -> wry::Result<()> {
     let launch_mode = if let Some(url) = app_url {
         let resolved = resolve_cli_target(&url, true, true).unwrap_or(url);
         AppLaunchMode::Pwa {
+            profile_id,
             url: resolved,
             title: app_title,
         }
     } else {
         AppLaunchMode::Normal {
+            profile_id,
             restore_session: !smoke_test && !stress_test && !new_window,
             cli_urls,
             smoke_test,

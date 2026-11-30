@@ -10,7 +10,9 @@ use std::time::Duration;
 use url::Url;
 
 use crate::navigation::is_internal_url;
-use crate::storage::{BrowserSettings, unix_now};
+use crate::storage::{
+    BrowserSettings, CategoryBlockTotals, DailyBlockStat, recent_day_keys, today_day_key, unix_now,
+};
 
 const MAX_RECENT_BLOCKED: usize = 80;
 const FILTER_DAT_FILENAME: &str = "ferrum_lists.dat";
@@ -84,6 +86,28 @@ pub struct BlockedEvent {
     pub timestamp: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainBlockStat {
+    pub domain: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CategoryStat {
+    pub key: String,
+    pub label: String,
+    pub count: u64,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PrivacyAnalyticsSnapshot {
+    pub daily: Vec<DailyBlockStat>,
+    pub top_domains: Vec<DomainBlockStat>,
+    pub categories: Vec<CategoryStat>,
+    pub estimated_time_saved_secs: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockDecision {
     pub domain: String,
@@ -104,6 +128,9 @@ pub struct AdBlockEngine {
     community_rules_count: usize,
     total_blocked: AtomicU64,
     bytes_saved: AtomicU64,
+    daily_stats: HashMap<String, (u64, u64)>,
+    category_totals: CategoryBlockTotals,
+    domain_totals: HashMap<String, u64>,
     tab_counts: HashMap<u64, u64>,
     tab_recent: HashMap<u64, VecDeque<BlockedEvent>>,
 }
@@ -154,6 +181,13 @@ impl AdBlockEngine {
             }
         }
 
+        let mut daily_stats = HashMap::new();
+        for d in &settings.daily_block_stats {
+            if !d.day.is_empty() {
+                daily_stats.insert(d.day.clone(), (d.blocked, d.bytes_saved));
+            }
+        }
+
         Self {
             enabled: settings.shield_enabled,
             cosmetic_enabled: settings.cosmetic_filtering,
@@ -168,6 +202,9 @@ impl AdBlockEngine {
             community_rules_count,
             total_blocked: AtomicU64::new(settings.total_blocked_lifetime),
             bytes_saved: AtomicU64::new(settings.bytes_saved_lifetime),
+            daily_stats,
+            category_totals: settings.category_block_totals.clone(),
+            domain_totals: settings.top_blocked_domains.clone(),
             tab_counts: HashMap::new(),
             tab_recent: HashMap::new(),
         }
@@ -321,10 +358,38 @@ impl AdBlockEngine {
     }
 
     pub fn record_blocked(&mut self, tab_id: u64, url: &str, decision: &BlockDecision) {
+        let est_bytes = decision.category.estimated_bytes_saved();
         self.total_blocked.fetch_add(1, Ordering::Relaxed);
-        self.bytes_saved
-            .fetch_add(decision.category.estimated_bytes_saved(), Ordering::Relaxed);
+        self.bytes_saved.fetch_add(est_bytes, Ordering::Relaxed);
         *self.tab_counts.entry(tab_id).or_insert(0) += 1;
+
+        // Update 14-day rolling daily stats, category totals, and top tracker domains
+        let day = today_day_key();
+        let day_entry = self.daily_stats.entry(day).or_insert((0, 0));
+        day_entry.0 += 1;
+        day_entry.1 += est_bytes;
+
+        match decision.category {
+            BlockCategory::Ad => self.category_totals.ad += 1,
+            BlockCategory::EasyList => self.category_totals.easylist += 1,
+            BlockCategory::Tracker => self.category_totals.tracker += 1,
+            BlockCategory::Analytics => self.category_totals.analytics += 1,
+            BlockCategory::Social => self.category_totals.social += 1,
+            BlockCategory::Security => self.category_totals.security += 1,
+            BlockCategory::Popup => self.category_totals.popup += 1,
+            BlockCategory::Custom => self.category_totals.custom += 1,
+        }
+
+        let norm_dom = normalize_domain(&decision.domain);
+        if !norm_dom.is_empty() {
+            *self.domain_totals.entry(norm_dom).or_insert(0) += 1;
+            if self.domain_totals.len() > 80 {
+                let mut pairs: Vec<(String, u64)> = self.domain_totals.drain().collect();
+                pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
+                pairs.truncate(40);
+                self.domain_totals = pairs.into_iter().collect();
+            }
+        }
 
         let queue = self
             .tab_recent
@@ -343,6 +408,125 @@ impl AdBlockEngine {
         while queue.len() > MAX_RECENT_BLOCKED {
             queue.pop_back();
         }
+    }
+
+    pub fn analytics_snapshot(&self) -> PrivacyAnalyticsSnapshot {
+        let daily: Vec<DailyBlockStat> = recent_day_keys(7)
+            .into_iter()
+            .map(|day| {
+                let (blocked, bytes_saved) = self.daily_stats.get(&day).copied().unwrap_or((0, 0));
+                DailyBlockStat {
+                    day,
+                    blocked,
+                    bytes_saved,
+                }
+            })
+            .collect();
+
+        let mut dom_pairs: Vec<(String, u64)> = self
+            .domain_totals
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        dom_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_domains: Vec<DomainBlockStat> = dom_pairs
+            .into_iter()
+            .take(6)
+            .map(|(domain, count)| DomainBlockStat { domain, count })
+            .collect();
+
+        let ads_total = self.category_totals.ad + self.category_totals.easylist;
+        let categories: Vec<CategoryStat> = [
+            ("ads", "Anuncios", ads_total, "#ff453a"),
+            (
+                "tracker",
+                "Rastreadores",
+                self.category_totals.tracker,
+                "#ff9f0a",
+            ),
+            (
+                "analytics",
+                "Analítica",
+                self.category_totals.analytics,
+                "#64d2ff",
+            ),
+            ("social", "Social", self.category_totals.social, "#bf5af2"),
+            (
+                "security",
+                "Malware/Minero",
+                self.category_totals.security,
+                "#ff2d55",
+            ),
+            ("popup", "Popups", self.category_totals.popup, "#ffb340"),
+            (
+                "custom",
+                "Personalizado",
+                self.category_totals.custom,
+                "#e5e5ea",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, _, count, _)| *count > 0)
+        .map(|(key, label, count, color)| CategoryStat {
+            key: key.to_string(),
+            label: label.to_string(),
+            count,
+            color: color.to_string(),
+        })
+        .collect();
+
+        // Conservative ~50ms saved per blocked network ad/tracker request (network + JS parse)
+        let estimated_time_saved_secs = (self.total_blocked() * 50) / 1000;
+
+        PrivacyAnalyticsSnapshot {
+            daily,
+            top_domains,
+            categories,
+            estimated_time_saved_secs,
+        }
+    }
+
+    pub fn export_persisted_stats(
+        &self,
+    ) -> (
+        Vec<DailyBlockStat>,
+        CategoryBlockTotals,
+        HashMap<String, u64>,
+    ) {
+        let keep_days = recent_day_keys(14);
+        let daily: Vec<DailyBlockStat> = keep_days
+            .into_iter()
+            .filter_map(|day| {
+                self.daily_stats
+                    .get(&day)
+                    .copied()
+                    .filter(|(b, _)| *b > 0)
+                    .map(|(blocked, bytes_saved)| DailyBlockStat {
+                        day,
+                        blocked,
+                        bytes_saved,
+                    })
+            })
+            .collect();
+
+        let mut doms: Vec<(String, u64)> = self
+            .domain_totals
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        doms.sort_by_key(|a| std::cmp::Reverse(a.1));
+        doms.truncate(30);
+        let top_domains = doms.into_iter().collect();
+
+        (daily, self.category_totals.clone(), top_domains)
+    }
+
+    pub fn reset_privacy_stats(&mut self) {
+        self.total_blocked.store(0, Ordering::Relaxed);
+        self.bytes_saved.store(0, Ordering::Relaxed);
+        self.daily_stats.clear();
+        self.category_totals = CategoryBlockTotals::default();
+        self.domain_totals.clear();
     }
 
     /// Returns domain-specific cosmetic CSS rules from Brave `adblock-rust` if loaded.
@@ -2175,5 +2359,28 @@ mod tests {
                 .map(|d| d.category),
             Some(BlockCategory::EasyList)
         );
+
+        // Verify historical privacy analytics recording + top domains + daily rollup
+        engine.record_blocked(
+            1,
+            "https://pagead2.googlesyndication.com/ad.js",
+            &BlockDecision {
+                domain: "pagead2.googlesyndication.com".into(),
+                category: BlockCategory::Ad,
+            },
+        );
+        engine.record_blocked(
+            1,
+            "https://www.google-analytics.com/g/collect",
+            &BlockDecision {
+                domain: "www.google-analytics.com".into(),
+                category: BlockCategory::Analytics,
+            },
+        );
+        let snap = engine.analytics_snapshot();
+        assert_eq!(snap.daily.len(), 7);
+        assert_eq!(snap.daily.last().unwrap().blocked, 2);
+        assert_eq!(snap.top_domains.len(), 2);
+        assert_eq!(snap.categories.len(), 2);
     }
 }

@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -32,17 +32,14 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-fn lock_file_path() -> PathBuf {
-    let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("FerrumBrowser");
-    let _ = fs::create_dir_all(&dir);
-    dir.join("instance.lock.json")
+fn lock_file_path_for(profile_dir: &Path) -> PathBuf {
+    let _ = fs::create_dir_all(profile_dir);
+    profile_dir.join("instance.lock.json")
 }
 
-/// If another Ferrum main window is already running, forwards `urls` to it and returns `true`.
-/// The caller should then exit cleanly instead of spawning a duplicate main window.
-pub fn try_forward_to_running_instance(urls: &[String]) -> bool {
-    let lock_path = lock_file_path();
+/// If another Ferrum window for the given profile is already running, forwards `urls` to it and returns `true`.
+pub fn try_forward_to_running_instance_for(profile_dir: &Path, urls: &[String]) -> bool {
+    let lock_path = lock_file_path_for(profile_dir);
     let Ok(raw) = fs::read_to_string(&lock_path) else {
         return false;
     };
@@ -77,8 +74,12 @@ pub fn try_forward_to_running_instance(urls: &[String]) -> bool {
     matches!(reader.read_line(&mut reply), Ok(n) if n > 0 && reply.trim() == "OK")
 }
 
-/// Starts the localhost single-instance listener authenticated with a random 256-bit session token.
-pub fn start_listener(proxy: EventLoopProxy<BrowserEvent>) -> Option<SingleInstanceGuard> {
+/// Starts the localhost single-instance listener for a specific profile directory,
+/// authenticated with a random 256-bit session token.
+pub fn start_listener_for(
+    profile_dir: &Path,
+    proxy: EventLoopProxy<BrowserEvent>,
+) -> Option<SingleInstanceGuard> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
 
@@ -86,7 +87,7 @@ pub fn start_listener(proxy: EventLoopProxy<BrowserEvent>) -> Option<SingleInsta
     let _ = getrandom::fill(&mut token_bytes);
     let token = B64.encode(token_bytes);
 
-    let lock_path = lock_file_path();
+    let lock_path = lock_file_path_for(profile_dir);
     let lock = InstanceLock {
         port,
         token: token.clone(),

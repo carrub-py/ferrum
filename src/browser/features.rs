@@ -418,6 +418,7 @@ impl BrowserApp {
             let title = tab.title.clone();
             let url = tab.url.clone();
             let added = self.storage.toggle_bookmark(&title, &url);
+            self.mark_sync_dirty();
             if !is_internal_url(&url) {
                 self.show_toast(if added {
                     "Añadido a marcadores"
@@ -467,69 +468,187 @@ impl BrowserApp {
         self.ui_dirty = true;
     }
 
+    pub(super) fn mark_sync_dirty(&mut self) {
+        if self.storage.settings.gist_auto_sync
+            && self.storage.settings.gist_token_dpapi.is_some()
+            && self.storage.settings.gist_passphrase_dpapi.is_some()
+        {
+            self.sync_dirty_since.get_or_insert_with(Instant::now);
+        }
+    }
+
     pub(super) fn start_gist_sync_push(&mut self, passphrase: String) {
+        let resolved_pass = if passphrase.trim().is_empty() {
+            match self
+                .storage
+                .settings
+                .gist_passphrase_dpapi
+                .as_deref()
+                .map(unprotect_token_dpapi)
+            {
+                Some(Ok(p)) if !p.trim().is_empty() => p,
+                _ => {
+                    self.show_toast("Introduce tu clave de cifrado E2EE (mín. 6 caracteres)");
+                    return;
+                }
+            }
+        } else {
+            passphrase
+        };
+        self.start_gist_sync_push_inner(resolved_pass, false);
+    }
+
+    pub(super) fn start_auto_gist_sync_push(&mut self) {
+        let Some(pass_blob) = self.storage.settings.gist_passphrase_dpapi.clone() else {
+            return;
+        };
+        let Ok(pass) = unprotect_token_dpapi(&pass_blob) else {
+            return;
+        };
+        if pass.trim().len() < 6 {
+            return;
+        }
+        self.start_gist_sync_push_inner(pass, true);
+    }
+
+    fn start_gist_sync_push_inner(&mut self, passphrase: String, silent: bool) {
         if self.sync_busy {
             return;
         }
         let Some(token_blob) = self.storage.settings.gist_token_dpapi.clone() else {
-            self.show_toast("Guarda primero tu token de GitHub (scope gist)");
+            if !silent {
+                self.show_toast("Guarda primero tu token de GitHub (scope gist)");
+            }
             return;
         };
         let token = match unprotect_token_dpapi(&token_blob) {
             Ok(t) if !t.trim().is_empty() => t,
             Ok(_) => {
-                self.show_toast("Token de GitHub vacío");
+                if !silent {
+                    self.show_toast("Token de GitHub vacío");
+                }
                 return;
             }
             Err(e) => {
-                self.show_toast(e);
+                if !silent {
+                    self.show_toast(e);
+                }
                 return;
             }
         };
         self.sync_busy = true;
-        self.sync_status = Some("Cifrando localmente y subiendo a Gist privado...".into());
+        self.sync_status = Some(if silent {
+            "Auto-sincronizando cambios cifrados E2EE...".into()
+        } else {
+            "Cifrando localmente y subiendo a Gist privado...".into()
+        });
         self.ui_dirty = true;
 
         let data_dir = self.storage.data_dir();
         let existing_id = self.storage.settings.gist_sync_id.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let res = push_encrypted_gist(&data_dir, &token, existing_id.as_deref(), &passphrase);
+            let res = push_encrypted_gist(
+                &data_dir,
+                &token,
+                existing_id.as_deref(),
+                &passphrase,
+                silent,
+            );
             let _ = proxy.send_event(BrowserEvent::GistSyncPushFinished(res));
         });
     }
 
     pub(super) fn start_gist_sync_pull(&mut self, passphrase: String) {
+        let resolved_pass = if passphrase.trim().is_empty() {
+            match self
+                .storage
+                .settings
+                .gist_passphrase_dpapi
+                .as_deref()
+                .map(unprotect_token_dpapi)
+            {
+                Some(Ok(p)) if !p.trim().is_empty() => p,
+                _ => {
+                    self.show_toast("Introduce tu clave de cifrado E2EE (mín. 6 caracteres)");
+                    return;
+                }
+            }
+        } else {
+            passphrase
+        };
+        self.start_gist_sync_pull_inner(resolved_pass, None, false);
+    }
+
+    pub(super) fn start_auto_gist_sync_pull(&mut self) {
+        let Some(pass_blob) = self.storage.settings.gist_passphrase_dpapi.clone() else {
+            return;
+        };
+        let Ok(pass) = unprotect_token_dpapi(&pass_blob) else {
+            return;
+        };
+        if pass.trim().len() < 6 {
+            return;
+        }
+        let known_remote = self.storage.settings.gist_remote_updated_at.clone();
+        self.start_gist_sync_pull_inner(pass, known_remote, true);
+    }
+
+    fn start_gist_sync_pull_inner(
+        &mut self,
+        passphrase: String,
+        skip_if_remote_matches: Option<String>,
+        silent: bool,
+    ) {
         if self.sync_busy {
             return;
         }
         let Some(token_blob) = self.storage.settings.gist_token_dpapi.clone() else {
-            self.show_toast("Guarda primero tu token de GitHub (scope gist)");
+            if !silent {
+                self.show_toast("Guarda primero tu token de GitHub (scope gist)");
+            }
             return;
         };
         let Some(gist_id) = self.storage.settings.gist_sync_id.clone() else {
-            self.show_toast("Indica el ID del Gist privado para descargar");
+            if !silent {
+                self.show_toast("Indica el ID del Gist privado para descargar");
+            }
             return;
         };
         let token = match unprotect_token_dpapi(&token_blob) {
             Ok(t) if !t.trim().is_empty() => t,
             Ok(_) => {
-                self.show_toast("Token de GitHub vacío");
+                if !silent {
+                    self.show_toast("Token de GitHub vacío");
+                }
                 return;
             }
             Err(e) => {
-                self.show_toast(e);
+                if !silent {
+                    self.show_toast(e);
+                }
                 return;
             }
         };
         self.sync_busy = true;
-        self.sync_status = Some("Descargando y descifrando desde Gist privado...".into());
+        self.sync_status = Some(if silent {
+            "Comprobando cambios remotos en Gist privado...".into()
+        } else {
+            "Descargando y descifrando desde Gist privado...".into()
+        });
         self.ui_dirty = true;
 
         let data_dir = self.storage.data_dir();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let res = pull_encrypted_gist(&data_dir, &token, &gist_id, &passphrase);
+            let res = pull_encrypted_gist(
+                &data_dir,
+                &token,
+                &gist_id,
+                &passphrase,
+                skip_if_remote_matches.as_deref(),
+                silent,
+            );
             let _ = proxy.send_event(BrowserEvent::GistSyncPullFinished(res));
         });
     }

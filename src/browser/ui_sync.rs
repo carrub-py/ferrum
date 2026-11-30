@@ -278,15 +278,26 @@ impl BrowserApp {
                 self.window.set_title(title);
                 return;
             }
-            let prefix = if tab.is_private { "[Privado] " } else { "" };
+            let prof_prefix = if self.profile_id != DEFAULT_PROFILE_ID {
+                let name = self
+                    .profile_store
+                    .get(&self.profile_id)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or(&self.profile_id);
+                format!("[{name}] ")
+            } else {
+                String::new()
+            };
+            let priv_prefix = if tab.is_private { "[Privado] " } else { "" };
             if tab.title.is_empty()
                 || tab.title == "Nueva pestaña"
                 || tab.title == "Pestaña privada"
             {
-                self.window.set_title(&format!("{prefix}Ferrum Browser"));
+                self.window
+                    .set_title(&format!("{prof_prefix}{priv_prefix}Ferrum Browser"));
             } else {
                 self.window
-                    .set_title(&format!("{prefix}{} — Ferrum", tab.title));
+                    .set_title(&format!("{prof_prefix}{priv_prefix}{} — Ferrum", tab.title));
             }
         }
     }
@@ -389,6 +400,12 @@ impl BrowserApp {
             self.last_persisted_blocked = current;
             self.storage.settings.total_blocked_lifetime = current;
             self.storage.settings.bytes_saved_lifetime = bytes;
+            if let Ok(engine) = self.adblock.read() {
+                let (daily, cats, doms) = engine.export_persisted_stats();
+                self.storage.settings.daily_block_stats = daily;
+                self.storage.settings.category_block_totals = cats;
+                self.storage.settings.top_blocked_domains = doms;
+            }
             self.storage.save_settings();
         }
     }
@@ -479,6 +496,7 @@ impl BrowserApp {
                     custom_blocked_domains: engine.custom_blocked_sorted(),
                     custom_cosmetic_rules,
                     permissions: self.storage.settings.permissions.clone(),
+                    analytics: engine.analytics_snapshot(),
                 };
                 (snap, counts)
             }
@@ -510,6 +528,7 @@ impl BrowserApp {
                     custom_blocked_domains: Vec::new(),
                     custom_cosmetic_rules,
                     permissions: self.storage.settings.permissions.clone(),
+                    analytics: PrivacyAnalyticsSnapshot::default(),
                 },
                 vec![0; self.tabs.len()],
             ),
@@ -605,9 +624,21 @@ impl BrowserApp {
         let mut closed_tabs = self.closed_tabs.clone();
         closed_tabs.reverse();
 
+        let active_prof = self.profile_store.get(&self.profile_id);
+        let active_profile_name = active_prof
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Personal".to_string());
+        let active_profile_accent = active_prof
+            .map(|p| p.accent.clone())
+            .unwrap_or_else(|| "#e5e5ea".to_string());
+
         UiState {
             is_pwa_mode: self.is_pwa_mode,
             pwa_title: self.pwa_title.clone(),
+            active_profile_id: self.profile_id.clone(),
+            active_profile_name,
+            active_profile_accent,
+            profiles: self.profile_store.profiles.clone(),
             tabs,
             active_tab_id: self.active_tab_id,
             split_tab_id: self.split_tab_id,
@@ -621,6 +652,9 @@ impl BrowserApp {
             memory: self.memory_stats.clone(),
             sync: SyncSnapshot {
                 has_token: self.storage.settings.gist_token_dpapi.is_some(),
+                has_passphrase: self.storage.settings.gist_passphrase_dpapi.is_some(),
+                auto_sync: self.storage.settings.gist_auto_sync,
+                pending_changes: self.sync_dirty_since.is_some(),
                 gist_id: self.storage.settings.gist_sync_id.clone(),
                 last_sync: self.storage.settings.gist_last_sync,
                 busy: self.sync_busy,

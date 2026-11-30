@@ -11,12 +11,15 @@ pub struct MemoryStats {
 }
 
 /// Launches an independent Ferrum browser window (`Ctrl+N` or "Move tab to new window").
-pub fn spawn_new_browser_window(initial_url: Option<&str>) -> bool {
+pub fn spawn_new_browser_window(profile_id: &str, initial_url: Option<&str>) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let mut cmd = Command::new(exe);
     cmd.arg("--new-window");
+    if !profile_id.is_empty() && profile_id != crate::profiles::DEFAULT_PROFILE_ID {
+        cmd.arg(format!("--profile={profile_id}"));
+    }
     if let Some(url) = initial_url
         && !url.is_empty()
     {
@@ -25,12 +28,27 @@ pub fn spawn_new_browser_window(initial_url: Option<&str>) -> bool {
     cmd.spawn().is_ok()
 }
 
-/// Launches a sleek standalone Web App (PWA) window for the given URL.
-pub fn spawn_pwa_window(url: &str, title: Option<&str>) -> bool {
+/// Launches (or focuses via per-profile single-instance IPC) a window for another independent profile.
+pub fn spawn_profile_window(profile_id: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let mut cmd = Command::new(exe);
+    if !profile_id.is_empty() && profile_id != crate::profiles::DEFAULT_PROFILE_ID {
+        cmd.arg(format!("--profile={profile_id}"));
+    }
+    cmd.spawn().is_ok()
+}
+
+/// Launches a sleek standalone Web App (PWA) window for the given URL.
+pub fn spawn_pwa_window(profile_id: &str, url: &str, title: Option<&str>) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    if !profile_id.is_empty() && profile_id != crate::profiles::DEFAULT_PROFILE_ID {
+        cmd.arg(format!("--profile={profile_id}"));
+    }
     cmd.arg(format!("--app={url}"));
     if let Some(t) = title
         && !t.trim().is_empty()
@@ -38,6 +56,48 @@ pub fn spawn_pwa_window(url: &str, title: Option<&str>) -> bool {
         cmd.arg(format!("--app-title={}", t.trim()));
     }
     cmd.spawn().is_ok()
+}
+
+/// Creates a dedicated Desktop shortcut (`.lnk`) that launches a specific independent profile directly.
+pub fn create_profile_desktop_shortcut(
+    profile_name: &str,
+    profile_id: &str,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe =
+            std::env::current_exe().map_err(|e| format!("No se pudo ubicar el ejecutable: {e}"))?;
+        let exe_str = exe.to_string_lossy().into_owned();
+        let work_dir = exe
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let desktop = known_folder_path(true)?;
+        let safe_name: String = profile_name
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
+            .take(36)
+            .collect();
+        let label = if safe_name.trim().is_empty() {
+            profile_id.to_string()
+        } else {
+            safe_name.trim().to_string()
+        };
+        let lnk = desktop.join(format!("Ferrum — {label}.lnk"));
+        let args = if profile_id == crate::profiles::DEFAULT_PROFILE_ID {
+            String::new()
+        } else {
+            format!("--profile={profile_id}")
+        };
+        let desc = format!("Ferrum Browser (Perfil {label})");
+        create_lnk_native(&lnk, &exe_str, &args, &work_dir, &desc)?;
+        Ok(format!("Acceso directo creado: Ferrum — {label}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (profile_name, profile_id);
+        Err("Accesos directos nativos disponibles solo en Windows.".into())
+    }
 }
 
 /// Registers Ferrum Browser under HKCU using native Win32 Registry APIs (zero PowerShell, no UAC)

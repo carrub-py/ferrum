@@ -156,6 +156,26 @@ impl Default for PermissionSettings {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DailyBlockStat {
+    pub day: String,
+    pub blocked: u64,
+    pub bytes_saved: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CategoryBlockTotals {
+    pub ad: u64,
+    pub tracker: u64,
+    pub analytics: u64,
+    pub social: u64,
+    pub security: u64,
+    pub popup: u64,
+    pub easylist: u64,
+    pub custom: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserSettings {
@@ -194,10 +214,20 @@ pub struct BrowserSettings {
     #[serde(default = "default_true")]
     pub onboarding_completed: bool,
     pub gist_token_dpapi: Option<String>,
+    pub gist_passphrase_dpapi: Option<String>,
+    #[serde(default)]
+    pub gist_auto_sync: bool,
     pub gist_sync_id: Option<String>,
+    pub gist_remote_updated_at: Option<String>,
     pub gist_last_sync: u64,
     pub total_blocked_lifetime: u64,
     pub bytes_saved_lifetime: u64,
+    #[serde(default)]
+    pub daily_block_stats: Vec<DailyBlockStat>,
+    #[serde(default)]
+    pub category_block_totals: CategoryBlockTotals,
+    #[serde(default)]
+    pub top_blocked_domains: HashMap<String, u64>,
 }
 
 fn default_true() -> bool {
@@ -245,10 +275,16 @@ impl Default for BrowserSettings {
             newtab_style: default_newtab_style(),
             onboarding_completed: true,
             gist_token_dpapi: None,
+            gist_passphrase_dpapi: None,
+            gist_auto_sync: false,
             gist_sync_id: None,
+            gist_remote_updated_at: None,
             gist_last_sync: 0,
             total_blocked_lifetime: 0,
             bytes_saved_lifetime: 0,
+            daily_block_stats: Vec::new(),
+            category_block_totals: CategoryBlockTotals::default(),
+            top_blocked_domains: HashMap::new(),
         }
     }
 }
@@ -263,10 +299,8 @@ pub struct BrowserStorage {
 }
 
 impl BrowserStorage {
-    pub fn load() -> Self {
-        let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        let data_dir = base.join("FerrumBrowser");
-        Self::load_from_dir(data_dir)
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from_dir(crate::profiles::profile_data_dir(profile_id))
     }
 
     pub fn load_from_dir(data_dir: PathBuf) -> Self {
@@ -418,12 +452,6 @@ impl BrowserStorage {
                 list.join(", ")
             ))
         }
-    }
-
-    pub fn filters_dir(&self) -> PathBuf {
-        let dir = self.data_dir.join("filters");
-        let _ = fs::create_dir_all(&dir);
-        dir
     }
 
     pub fn webview_profile_dir(&self) -> PathBuf {
@@ -983,9 +1011,17 @@ impl BrowserStorage {
         }
     }
 
-    pub fn set_gist_sync_config(&mut self, token_dpapi: Option<String>, gist_id: Option<String>) {
+    pub fn set_gist_sync_config(
+        &mut self,
+        token_dpapi: Option<String>,
+        passphrase_dpapi: Option<String>,
+        gist_id: Option<String>,
+    ) {
         if let Some(tok) = token_dpapi {
             self.settings.gist_token_dpapi = if tok.is_empty() { None } else { Some(tok) };
+        }
+        if let Some(pass) = passphrase_dpapi {
+            self.settings.gist_passphrase_dpapi = if pass.is_empty() { None } else { Some(pass) };
         }
         if let Some(gid) = gist_id {
             let trimmed = gid.trim().to_string();
@@ -998,16 +1034,44 @@ impl BrowserStorage {
         self.save_settings();
     }
 
+    pub fn set_gist_auto_sync(&mut self, enabled: bool) {
+        self.settings.gist_auto_sync = enabled;
+        if !enabled {
+            self.settings.gist_passphrase_dpapi = None;
+        }
+        self.save_settings();
+    }
+
     pub fn clear_gist_sync_config(&mut self) {
         self.settings.gist_token_dpapi = None;
+        self.settings.gist_passphrase_dpapi = None;
+        self.settings.gist_auto_sync = false;
         self.settings.gist_sync_id = None;
+        self.settings.gist_remote_updated_at = None;
         self.settings.gist_last_sync = 0;
         self.save_settings();
     }
 
-    pub fn record_gist_synced(&mut self, gist_id: String, synced_at: u64) {
+    pub fn record_gist_synced(
+        &mut self,
+        gist_id: String,
+        synced_at: u64,
+        remote_updated_at: Option<String>,
+    ) {
         self.settings.gist_sync_id = Some(gist_id);
         self.settings.gist_last_sync = synced_at;
+        if remote_updated_at.is_some() {
+            self.settings.gist_remote_updated_at = remote_updated_at;
+        }
+        self.save_settings();
+    }
+
+    pub fn reset_privacy_stats(&mut self) {
+        self.settings.total_blocked_lifetime = 0;
+        self.settings.bytes_saved_lifetime = 0;
+        self.settings.daily_block_stats.clear();
+        self.settings.category_block_totals = CategoryBlockTotals::default();
+        self.settings.top_blocked_domains.clear();
         self.save_settings();
     }
 }
@@ -1092,6 +1156,33 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Converts Unix day count (`secs / 86400`) to `YYYY-MM-DD` (Howard Hinnant civil-from-days).
+pub fn day_key_from_unix_secs(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub fn today_day_key() -> String {
+    day_key_from_unix_secs(unix_now())
+}
+
+pub fn recent_day_keys(days: usize) -> Vec<String> {
+    let now = unix_now();
+    (0..days)
+        .rev()
+        .map(|offset| day_key_from_unix_secs(now.saturating_sub(offset as u64 * 86_400)))
+        .collect()
 }
 
 pub fn generate_id(prefix: &str) -> String {

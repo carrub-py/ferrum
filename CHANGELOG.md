@@ -2,6 +2,13 @@
 
 Todos los cambios notables de **Ferrum Browser** se documentan en este archivo.
 
+## [0.8.0] — 2026-11-30
+
+### Perfiles independientes, Auto-Sync E2EE y Analítica de Privacidad
+- **Perfiles independientes (`Personal`, `Trabajo`, `Gaming` o personalizados):** cada perfil cuenta con su propio directorio aislado (`bookmarks.json`, `history.json`, `notes.json`, `settings.json`, `userscripts.json`, bóveda cifrada `vault.enc` y perfil WebView2 de cookies/sesiones independiente), compartiendo únicamente el caché compilado de filtros comunitarios. Soporta ventanas en paralelo por perfil (`--profile=<id>`), indicador de perfil activo en la barra y creación de accesos directos individuales en el Escritorio (`Ferrum — Trabajo.lnk`).
+- **Sincronización E2EE automática en segundo plano (GitHub Gist privado):** nuevo interruptor **Auto-Sync** con token y clave E2EE protegidos localmente vía **Windows DPAPI**; realiza **auto-pull silencioso al abrir** (comprobando `updated_at` del Gist remoto para evitar descargas innecesarias y preservando las claves DPAPI locales de cada PC) y **auto-push inteligente con debounce** tras editar marcadores, notas, bóveda, userscripts o ajustes.
+- **Resumen y gráfica histórica de privacidad en Escudo:** panel visual estilo Apple Obsidian con **gráfica minimalista de 7 días**, **tiempo estimado y ancho de banda ahorrados**, distribución por categoría (Anuncios, Rastreadores, Analítica, Social, Malware/Minero, Popups) y **Top 5 dominios rastreadores bloqueados**, persistido localmente entre sesiones con opción de reinicio.
+
 ## [0.7.2] — 2026-11-30
 
 ### Corrección en Modo Twitch Discreto

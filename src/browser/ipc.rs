@@ -115,7 +115,7 @@ impl BrowserApp {
                 self.focus_omnibox();
             }
             ShortcutAction::NewWindow => {
-                if spawn_new_browser_window(None) {
+                if spawn_new_browser_window(&self.profile_id, None) {
                     self.show_toast("Abriendo nueva ventana...");
                 }
             }
@@ -146,7 +146,7 @@ impl BrowserApp {
                     .find(|t| t.id == id)
                     .map(|t| t.url.clone())
                     .filter(|u| !is_internal_url(u));
-                if spawn_new_browser_window(url.as_deref()) {
+                if spawn_new_browser_window(&self.profile_id, url.as_deref()) {
                     if self.tabs.len() > 1 {
                         self.close_tab(id);
                     }
@@ -347,9 +347,13 @@ impl BrowserApp {
             IpcCommand::CompleteOnboarding => {
                 self.complete_onboarding();
             }
-            IpcCommand::SaveGistSyncConfig { token, gist_id } => {
+            IpcCommand::SaveGistSyncConfig {
+                token,
+                gist_id,
+                passphrase,
+            } => {
                 let tok_trimmed = token.trim();
-                let protected = if tok_trimmed.is_empty() {
+                let protected_tok = if tok_trimmed.is_empty() {
                     None
                 } else {
                     match protect_token_dpapi(tok_trimmed) {
@@ -360,16 +364,78 @@ impl BrowserApp {
                         }
                     }
                 };
-                self.storage.set_gist_sync_config(protected, Some(gist_id));
+                let pass_trimmed = passphrase.trim();
+                let protected_pass = if pass_trimmed.is_empty() {
+                    None
+                } else if pass_trimmed.len() < 6 {
+                    self.show_toast("La clave E2EE debe tener al menos 6 caracteres");
+                    return;
+                } else {
+                    match protect_token_dpapi(pass_trimmed) {
+                        Ok(blob) => Some(blob),
+                        Err(e) => {
+                            self.show_toast(e);
+                            return;
+                        }
+                    }
+                };
+                self.storage
+                    .set_gist_sync_config(protected_tok, protected_pass, Some(gist_id));
                 self.sync_status =
-                    Some("Configuración guardada (token cifrado con Windows DPAPI)".into());
+                    Some("Configuración guardada (cifrada con Windows DPAPI)".into());
                 self.show_toast("Configuración de Sync E2EE guardada con Windows DPAPI");
+                self.ui_dirty = true;
+            }
+            IpcCommand::ToggleGistAutoSync { passphrase } => {
+                let next = !self.storage.settings.gist_auto_sync;
+                if next {
+                    if self.storage.settings.gist_token_dpapi.is_none() {
+                        self.show_toast("Guarda primero tu token de GitHub (permiso gist)");
+                        return;
+                    }
+                    let supplied = passphrase.unwrap_or_default();
+                    let trimmed = supplied.trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.len() < 6 {
+                            self.show_toast("La clave E2EE debe tener al menos 6 caracteres");
+                            return;
+                        }
+                        match protect_token_dpapi(trimmed) {
+                            Ok(blob) => {
+                                self.storage.set_gist_sync_config(None, Some(blob), None);
+                            }
+                            Err(e) => {
+                                self.show_toast(e);
+                                return;
+                            }
+                        }
+                    }
+                    if self.storage.settings.gist_passphrase_dpapi.is_none() {
+                        self.show_toast("Escribe tu clave maestra E2EE antes de activar Auto-Sync");
+                        return;
+                    }
+                    self.storage.set_gist_auto_sync(true);
+                    self.sync_status =
+                        Some("Auto-Sync E2EE activo (pull al abrir + push inteligente)".into());
+                    self.show_toast("Auto-sincronización E2EE activada en segundo plano");
+                    if self.storage.settings.gist_sync_id.is_some() {
+                        self.start_auto_gist_sync_pull();
+                    } else {
+                        self.mark_sync_dirty();
+                    }
+                } else {
+                    self.storage.set_gist_auto_sync(false);
+                    self.sync_dirty_since = None;
+                    self.sync_status = Some("Auto-Sync pausado (clave DPAPI borrada)".into());
+                    self.show_toast("Auto-sincronización E2EE desactivada");
+                }
                 self.ui_dirty = true;
             }
             IpcCommand::ClearGistSyncConfig => {
                 self.storage.clear_gist_sync_config();
+                self.sync_dirty_since = None;
                 self.sync_status = Some("Sincronización Gist desconectada".into());
-                self.show_toast("Token y configuración de Sync eliminados");
+                self.show_toast("Token, clave y configuración de Sync eliminados");
                 self.ui_dirty = true;
             }
             IpcCommand::SyncGistPush { passphrase } => {
@@ -377,6 +443,65 @@ impl BrowserApp {
             }
             IpcCommand::SyncGistPull { passphrase } => {
                 self.start_gist_sync_pull(passphrase);
+            }
+            IpcCommand::CreateProfile {
+                name,
+                accent,
+                open_now,
+            } => match self.profile_store.create(&name, &accent) {
+                Ok(prof) => {
+                    if open_now {
+                        let _ = spawn_profile_window(&prof.id);
+                        self.show_toast(format!("Perfil «{}» creado y abriendo...", prof.name));
+                    } else {
+                        self.show_toast(format!("Perfil independiente «{}» creado", prof.name));
+                    }
+                    self.ui_dirty = true;
+                }
+                Err(e) => self.show_toast(e),
+            },
+            IpcCommand::OpenProfileWindow { id } => {
+                self.profile_store.reload();
+                if id == self.profile_id {
+                    self.show_toast("Ya estás usando este perfil");
+                } else if spawn_profile_window(&id) {
+                    let label = self
+                        .profile_store
+                        .get(&id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or(id);
+                    self.show_toast(format!("Abriendo perfil «{label}»..."));
+                }
+            }
+            IpcCommand::CreateProfileShortcut { id } => {
+                self.profile_store.reload();
+                let name = self
+                    .profile_store
+                    .get(&id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                match create_profile_desktop_shortcut(&name, &id) {
+                    Ok(msg) => self.show_toast(msg),
+                    Err(e) => self.show_toast(e),
+                }
+            }
+            IpcCommand::DeleteProfile { id } => {
+                match self.profile_store.delete(&id, &self.profile_id) {
+                    Ok(name) => {
+                        self.show_toast(format!("Perfil «{name}» eliminado"));
+                        self.ui_dirty = true;
+                    }
+                    Err(e) => self.show_toast(e),
+                }
+            }
+            IpcCommand::ResetPrivacyStats => {
+                if let Ok(mut engine) = self.adblock.write() {
+                    engine.reset_privacy_stats();
+                }
+                self.last_persisted_blocked = 0;
+                self.storage.reset_privacy_stats();
+                self.show_toast("Estadísticas de privacidad reiniciadas");
+                self.ui_dirty = true;
             }
             IpcCommand::NewTab { url, private } => {
                 self.close_overlay();
@@ -388,7 +513,7 @@ impl BrowserApp {
                 }
             }
             IpcCommand::NewWindow { url } => {
-                if spawn_new_browser_window(url.as_deref()) {
+                if spawn_new_browser_window(&self.profile_id, url.as_deref()) {
                     self.show_toast("Nueva ventana iniciada");
                 }
             }
@@ -399,7 +524,7 @@ impl BrowserApp {
                     } else {
                         Some(url.as_str())
                     };
-                    if spawn_new_browser_window(target) {
+                    if spawn_new_browser_window(&self.profile_id, target) {
                         self.context_tab_id = None;
                         if self.tabs.len() > 1 {
                             self.close_tab(id);
@@ -413,7 +538,7 @@ impl BrowserApp {
                     .filter(|t| !is_internal_url(&t.url))
                     .map(|t| (t.url.clone(), t.title.clone()))
                 {
-                    if spawn_pwa_window(&url, Some(&title)) {
+                    if spawn_pwa_window(&self.profile_id, &url, Some(&title)) {
                         self.show_toast(format!("Abriendo «{title}» como Web App"));
                     }
                 } else {
@@ -437,8 +562,8 @@ impl BrowserApp {
             IpcCommand::OpenCurrentInFullBrowser => {
                 if let Some(url) = self.active_tab().map(|t| t.url.clone()) {
                     let list = vec![url.clone()];
-                    if !try_forward_to_running_instance(&list) {
-                        spawn_new_browser_window(Some(&url));
+                    if !try_forward_to_running_instance_for(&self.storage.data_dir(), &list) {
+                        spawn_new_browser_window(&self.profile_id, Some(&url));
                     }
                 }
             }
@@ -618,6 +743,7 @@ impl BrowserApp {
                     .storage
                     .add_bookmark_in_folder(&title, &url, folder.as_deref())
                 {
+                    self.mark_sync_dirty();
                     self.show_toast("Marcador añadido");
                 }
                 self.ui_dirty = true;
@@ -632,12 +758,14 @@ impl BrowserApp {
                     .storage
                     .update_bookmark(&id, &title, &url, folder.as_deref())
                 {
+                    self.mark_sync_dirty();
                     self.show_toast("Marcador actualizado");
                 }
                 self.ui_dirty = true;
             }
             IpcCommand::ReorderBookmark { from_id, to_id } => {
                 self.storage.reorder_bookmark(&from_id, &to_id);
+                self.mark_sync_dirty();
                 self.ui_dirty = true;
             }
             IpcCommand::ExportBookmarksHtml => {
@@ -654,6 +782,7 @@ impl BrowserApp {
             }
             IpcCommand::RemoveBookmark { id } => {
                 self.storage.remove_bookmark(&id);
+                self.mark_sync_dirty();
                 self.ui_dirty = true;
             }
             IpcCommand::SetAccentTheme { theme } => {
@@ -664,6 +793,7 @@ impl BrowserApp {
                 if valid {
                     self.storage.settings.accent_theme = theme;
                     self.storage.save_settings();
+                    self.mark_sync_dirty();
                     self.refresh_newtab_snapshot(false);
                     if let Some(tab) = self.active_tab()
                         && is_internal_url(&tab.url)
@@ -679,6 +809,7 @@ impl BrowserApp {
                 if valid {
                     self.storage.settings.newtab_style = style;
                     self.storage.save_settings();
+                    self.mark_sync_dirty();
                     self.refresh_newtab_snapshot(false);
                     if let Some(tab) = self.active_tab()
                         && is_internal_url(&tab.url)
@@ -734,6 +865,7 @@ impl BrowserApp {
                             }
                         }
                         if added > 0 {
+                            self.mark_sync_dirty();
                             self.show_toast(format!("Importados {added} marcadores nuevos"));
                         } else {
                             self.show_toast("Todos los marcadores ya estaban en Ferrum");
@@ -791,10 +923,12 @@ impl BrowserApp {
                     (None, None)
                 };
                 self.storage.add_note(title, content, src_url, src_title);
+                self.mark_sync_dirty();
                 self.ui_dirty = true;
             }
             IpcCommand::RemoveNote { id } => {
                 self.storage.remove_note(&id);
+                self.mark_sync_dirty();
                 self.ui_dirty = true;
             }
             IpcCommand::TogglePanel { panel } => {
@@ -806,6 +940,9 @@ impl BrowserApp {
                 }
                 if panel == PanelTab::Tasks {
                     self.refresh_memory_stats_async();
+                }
+                if matches!(panel, PanelTab::Workspaces | PanelTab::Settings) {
+                    self.profile_store.reload();
                 }
                 if panel == PanelTab::Shield
                     && let Some(tab) = self.active_tab()
@@ -970,7 +1107,7 @@ impl BrowserApp {
                 }
                 self.updating_lists = true;
                 self.ui_dirty = true;
-                let filters_dir = self.storage.filters_dir();
+                let filters_dir = shared_filters_dir();
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let res = download_and_compile_filter_lists(filters_dir);
@@ -1048,6 +1185,7 @@ impl BrowserApp {
             IpcCommand::SetSearchEngine { engine } => {
                 self.storage.settings.search_engine = SearchEngine::from_id(&engine);
                 self.storage.save_settings();
+                self.mark_sync_dirty();
                 self.ui_dirty = true;
             }
             IpcCommand::ClearAllBrowsingData => {
@@ -1108,6 +1246,7 @@ impl BrowserApp {
                     self.vault.touch();
                     self.vault_error = None;
                     self.generated_password = None;
+                    self.mark_sync_dirty();
                     self.show_toast("Credencial cifrada y guardada");
                 }
                 Err(e) => {
@@ -1119,6 +1258,7 @@ impl BrowserApp {
                 Ok(()) => {
                     self.vault.touch();
                     self.vault_error = None;
+                    self.mark_sync_dirty();
                     self.show_toast("Credencial eliminada");
                 }
                 Err(e) => {
@@ -1234,16 +1374,19 @@ impl BrowserApp {
                 code,
             } => {
                 if self.userscripts.add(name, match_pattern, code) {
+                    self.mark_sync_dirty();
                     self.show_toast("Userscript guardado y activado");
                     self.ui_dirty = true;
                 }
             }
             IpcCommand::ToggleUserScript { id } => {
                 self.userscripts.toggle(&id);
+                self.mark_sync_dirty();
                 self.ui_dirty = true;
             }
             IpcCommand::RemoveUserScript { id } => {
                 self.userscripts.remove(&id);
+                self.mark_sync_dirty();
                 self.show_toast("Userscript eliminado");
                 self.ui_dirty = true;
             }

@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-use crate::adblock::BlockedEvent;
+use crate::adblock::{BlockedEvent, PrivacyAnalyticsSnapshot};
 use crate::autocomplete::OmniboxSuggestion;
 use crate::extensions::{ChromiumExtensionInfo, UserScript};
 use crate::importer::DetectedBrowser;
 use crate::navigation::SearchEngine;
 use crate::os_integration::MemoryStats;
+use crate::profiles::BrowserProfile;
 use crate::storage::{
     Bookmark, CustomSearchEngine, DownloadItem, HistoryEntry, LayoutMode, NoteItem, PermissionMode,
     PermissionSettings, TabGroup, Workspace,
@@ -101,6 +102,7 @@ pub struct ShieldSnapshot {
     pub custom_blocked_domains: Vec<String>,
     pub custom_cosmetic_rules: Vec<String>,
     pub permissions: PermissionSettings,
+    pub analytics: PrivacyAnalyticsSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +173,9 @@ pub struct SiteCookieInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncSnapshot {
     pub has_token: bool,
+    pub has_passphrase: bool,
+    pub auto_sync: bool,
+    pub pending_changes: bool,
     pub gist_id: Option<String>,
     pub last_sync: u64,
     pub busy: bool,
@@ -191,6 +196,10 @@ pub struct UpdateSnapshot {
 pub struct UiState {
     pub is_pwa_mode: bool,
     pub pwa_title: Option<String>,
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub active_profile_accent: String,
+    pub profiles: Vec<BrowserProfile>,
     pub tabs: Vec<TabSummary>,
     pub active_tab_id: u64,
     pub split_tab_id: Option<u64>,
@@ -325,6 +334,12 @@ pub enum IpcCommand {
     SaveGistSyncConfig {
         token: String,
         gist_id: String,
+        #[serde(default)]
+        passphrase: String,
+    },
+    ToggleGistAutoSync {
+        #[serde(default)]
+        passphrase: Option<String>,
     },
     ClearGistSyncConfig,
     SyncGistPush {
@@ -333,6 +348,22 @@ pub enum IpcCommand {
     SyncGistPull {
         passphrase: String,
     },
+    CreateProfile {
+        name: String,
+        accent: String,
+        #[serde(default)]
+        open_now: bool,
+    },
+    OpenProfileWindow {
+        id: String,
+    },
+    CreateProfileShortcut {
+        id: String,
+    },
+    DeleteProfile {
+        id: String,
+    },
+    ResetPrivacyStats,
     NewTab {
         url: Option<String>,
         private: Option<bool>,

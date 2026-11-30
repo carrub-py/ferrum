@@ -579,6 +579,10 @@
       <button class="tbtn" id="btn-cmd" title="Paleta de comandos (Ctrl+K)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
       </button>
+      <button class="shield-btn" id="btn-profile" style="display:none" title="Perfiles independientes">
+        <span class="ws-dot" id="prof-dot" style="width:7px;height:7px;border-radius:50%;background:#e5e5ea;"></span>
+        <span id="prof-name" style="font-size:11px;font-weight:550;max-width:74px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Personal</span>
+      </button>
       <div class="v-sep"></div>
       <div class="win-ctrls">
         <button class="wbtn" id="win-min" title="Minimizar"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><line x1="2" y1="6" x2="10" y2="6"/></svg></button>
@@ -666,6 +670,9 @@
   const btnShield = document.getElementById('btn-shield');
   const shieldCount = document.getElementById('shield-count');
   const btnCmd = document.getElementById('btn-cmd');
+  const btnProfile = document.getElementById('btn-profile');
+  const profDot = document.getElementById('prof-dot');
+  const profName = document.getElementById('prof-name');
   const progressBar = document.getElementById('progress-bar');
   const ctxBar = document.getElementById('ctx-bar');
   const findBar = document.getElementById('find-bar');
@@ -1047,6 +1054,13 @@
 
     const ws = next.workspaces.find(w => w.id === next.active_workspace_id) || next.workspaces[0];
     if (ws) { wsDot.style.background = ws.accent; wsName.textContent = ws.name; }
+    if (btnProfile) {
+      const showProfileChip = (next.profiles && next.profiles.length > 1) || (next.active_profile_id && next.active_profile_id !== 'default');
+      btnProfile.style.display = showProfileChip ? '' : 'none';
+      profDot.style.background = next.active_profile_accent || '#e5e5ea';
+      profName.textContent = next.active_profile_name || 'Personal';
+      btnProfile.title = `Perfil activo: ${next.active_profile_name || 'Personal'} · Clic para cambiar o crear perfiles`;
+    }
     btnWorkspace.classList.toggle('active', next.open_panel === 'workspaces');
     btnSidebar.classList.toggle('active', next.open_panel !== null);
     btnSplit.classList.toggle('active', next.split_tab_id !== null);
@@ -1226,6 +1240,7 @@
   btnDownloads.onclick = () => send({ cmd: 'toggle_panel', panel: 'downloads' });
   btnShield.onclick = () => send({ cmd: 'toggle_panel', panel: 'shield' });
   btnCmd.onclick = () => send({ cmd: 'toggle_panel', panel: 'commands' });
+  btnProfile.onclick = () => send({ cmd: 'toggle_panel', panel: 'workspaces' });
 
   const emitFind = (step) => send({ cmd: 'find_query', query: findInput.value, case_sensitive: findCaseSensitive, step });
   findInput.oninput = () => emitFind(0);

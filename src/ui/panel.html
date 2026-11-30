@@ -219,6 +219,46 @@
     color: #ffd180; border-radius: 9px; padding: 8px 10px; font-size: 11.5px; line-height: 1.4;
   }
 
+  /* Minimalist 7-day privacy chart & domain breakdown */
+  .chart-bars {
+    display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px;
+    align-items: end; height: 74px; padding: 6px 2px 0;
+  }
+  .chart-col {
+    display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%;
+    justify-content: flex-end; min-width: 0;
+  }
+  .chart-track {
+    width: 100%; flex: 1; display: flex; align-items: flex-end;
+    background: rgba(255, 255, 255, 0.045); border-radius: 6px; overflow: hidden;
+  }
+  .chart-fill {
+    width: 100%; border-radius: 6px 6px 2px 2px;
+    background: linear-gradient(180deg, #30d158, rgba(48, 209, 88, 0.38));
+    min-height: 2px; transition: height 220ms var(--ease);
+  }
+  .chart-fill.zero { background: rgba(255,255,255,0.08); }
+  .chart-lbl { font-size: 9.5px; color: var(--sec); font-variant-numeric: tabular-nums; }
+  .cat-stack {
+    display: flex; height: 6px; border-radius: 99px; overflow: hidden;
+    background: rgba(255,255,255,0.07); gap: 1px;
+  }
+  .cat-legend { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+  .cat-item { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--sec); }
+  .cat-item b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .cat-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .dom-bar-row { display: flex; flex-direction: column; gap: 3px; }
+  .dom-bar-head { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; }
+  .dom-bar-name { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dom-bar-cnt { color: var(--sec); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .dom-bar-track { height: 4px; border-radius: 99px; background: rgba(255,255,255,0.07); overflow: hidden; }
+  .dom-bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, rgba(255,159,10,0.85), rgba(255,69,58,0.85)); }
+  .prof-avatar {
+    width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0;
+    display: grid; place-items: center; font-size: 11px; font-weight: 700;
+    color: #050507;
+  }
+
   .dl-bar-wrap { width: 100%; height: 3px; border-radius: 99px; background: rgba(255,255,255,0.09); margin-top: 6px; overflow: hidden; }
   .dl-bar { height: 100%; background: var(--green); border-radius: 99px; transition: width 150ms linear; }
 
@@ -399,6 +439,7 @@
       { label: 'Traducir página actual al español', kbd: '', run: () => send({ cmd: 'translate_current_page' }) },
       { label: 'Modo Lectura sin distracciones', kbd: 'Alt+R', run: () => send({ cmd: 'toggle_reader_mode' }) },
       { label: 'Modo Oscuro OLED inteligente', kbd: 'Alt+D', run: () => send({ cmd: 'toggle_force_dark' }) },
+      { label: 'Gestionar perfiles independientes', kbd: '', run: () => send({ cmd: 'toggle_panel', panel: 'workspaces' }) },
       { label: 'Alternar Modo Twitch Discreto', kbd: '', run: () => send({ cmd: 'toggle_twitch_discreet' }) },
       { label: 'Alternar bloqueador de popups', kbd: '', run: () => send({ cmd: 'toggle_block_popups' }) },
       { label: 'Buscar texto en página', kbd: 'Ctrl+F', run: () => send({ cmd: 'open_find' }) },
@@ -515,6 +556,68 @@
         <div class="metric"><div class="m-val">${fmtNum(sh.total_blocked)}</div><div class="m-lbl">Total</div></div>
         <div class="metric"><div class="m-val">${fmtBytes(sh.bytes_saved)}</div><div class="m-lbl">Ahorrado</div></div>
       </div>
+
+      ${(() => {
+        const an = sh.analytics || { daily: [], top_domains: [], categories: [], estimated_time_saved_secs: 0 };
+        const secs = an.estimated_time_saved_secs || 0;
+        const fmtSavedTime = (v) => {
+          if (v < 60) return `${v} s`;
+          if (v < 3600) return `${Math.floor(v / 60)} min ${v % 60} s`;
+          return `${Math.floor(v / 3600)} h ${Math.floor((v % 3600) / 60)} min`;
+        };
+        const daily = an.daily || [];
+        const maxDay = Math.max(1, ...daily.map(d => d.blocked || 0));
+        const catTotal = Math.max(1, (an.categories || []).reduce((a, c) => a + (c.count || 0), 0));
+        const maxDom = Math.max(1, ...((an.top_domains || []).map(d => d.count || 0)));
+        return `
+          <div class="sec-lbl">
+            <span>Resumen de privacidad (7 días)</span>
+            ${sh.total_blocked > 0 ? '<button class="head-link" id="btn-reset-stats" style="padding:1px 5px;font-size:10.5px;">Reiniciar</button>' : ''}
+          </div>
+          <div class="group group-pad vstack">
+            <div class="hstack" style="justify-content:space-between;">
+              <div class="row-main">
+                <div class="row-title">Tiempo estimado ahorrado: ${fmtSavedTime(secs)}</div>
+                <div class="row-sub">Bloqueos diarios y ahorro de ancho de banda</div>
+              </div>
+              <span class="tag ok">${fmtBytes(sh.bytes_saved)}</span>
+            </div>
+            ${daily.length ? `
+              <div class="chart-bars">
+                ${daily.map(d => {
+                  const pct = d.blocked > 0 ? Math.max(10, Math.round((d.blocked / maxDay) * 100)) : 4;
+                  const shortDay = (d.day || '').slice(8, 10) + '/' + (d.day || '').slice(5, 7);
+                  return `
+                    <div class="chart-col" title="${esc(d.day)}: ${fmtNum(d.blocked)} bloqueados · ${fmtBytes(d.bytes_saved)}">
+                      <div class="chart-track"><div class="chart-fill ${d.blocked ? '' : 'zero'}" style="height:${pct}%"></div></div>
+                      <span class="chart-lbl">${esc(shortDay)}</span>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            ` : ''}
+            ${(an.categories || []).length ? `
+              <div class="cat-stack">
+                ${an.categories.map(c => `<div style="width:${Math.max(4, (c.count / catTotal) * 100)}%;background:${esc(c.color)}" title="${esc(c.label)}: ${fmtNum(c.count)}"></div>`).join('')}
+              </div>
+              <div class="cat-legend">
+                ${an.categories.map(c => `<span class="cat-item"><span class="cat-dot" style="background:${esc(c.color)}"></span>${esc(c.label)} <b>${fmtNum(c.count)}</b></span>`).join('')}
+              </div>
+            ` : '<div class="row-sub">Navega normalmente para ver tu gráfica de rastreadores bloqueados por categoría.</div>'}
+            ${(an.top_domains || []).length ? `
+              <div class="vstack" style="gap:6px;margin-top:4px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.06);">
+                <div style="font-size:10.5px;font-weight:600;color:var(--dim);">Top dominios bloqueados</div>
+                ${an.top_domains.slice(0, 5).map(d => `
+                  <div class="dom-bar-row">
+                    <div class="dom-bar-head"><span class="dom-bar-name" title="${esc(d.domain)}">${esc(d.domain)}</span><span class="dom-bar-cnt">${fmtNum(d.count)}</span></div>
+                    <div class="dom-bar-track"><div class="dom-bar-fill" style="width:${Math.max(8, Math.round((d.count / maxDom) * 100))}%"></div></div>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+        `;
+      })()}
 
       <div class="group group-pad">
         <div class="hstack" style="justify-content:space-between;margin-bottom:6px;">
@@ -640,6 +743,7 @@
     `;
 
     document.getElementById('sw-global').onclick = () => send({ cmd: 'toggle_shield_global' });
+    document.getElementById('btn-reset-stats')?.addEventListener('click', () => send({ cmd: 'reset_privacy_stats' }));
     document.getElementById('btn-upd-lists').onclick = () => send({ cmd: 'update_filter_lists' });
     document.getElementById('btn-picker')?.addEventListener('click', () => send({ cmd: 'start_element_picker' }));
     document.getElementById('btn-clr-cookies')?.addEventListener('click', () => send({ cmd: 'clear_current_site_cookies' }));
@@ -908,10 +1012,46 @@
 
   function renderWorkspaces(s) {
     const colors = ['#e5e5ea', '#64d2ff', '#30d158', '#bf5af2', '#ff9f0a', '#ff453a'];
+    const profiles = s.profiles || [];
+    const hasWork = profiles.some(p => p.id === 'trabajo');
+    const hasGaming = profiles.some(p => p.id === 'gaming');
     bodyEl.innerHTML = `
       <div class="page-head">
-        <h2 class="page-title">Espacios</h2>
+        <h2 class="page-title">Perfiles y Espacios</h2>
         <button class="head-link" id="btn-priv-new">+ Privada</button>
+      </div>
+
+      <div class="sec-lbl"><span>Perfiles independientes (datos, cookies y bóveda separados)</span><span>${profiles.length}</span></div>
+      <div class="group">
+        ${profiles.map(p => {
+          const isCur = p.id === s.active_profile_id;
+          const initial = (p.name || 'P').trim().charAt(0).toUpperCase();
+          return `
+            <div class="g-row ${isCur ? 'selected' : 'clickable'}" ${isCur ? '' : `data-prof-open="${esc(p.id)}"`}>
+              <span class="prof-avatar" style="background:${esc(p.accent || '#e5e5ea')}">${esc(initial)}</span>
+              <div class="row-main">
+                <div class="row-title">${esc(p.name)} ${isCur ? '<span class="tag ok" style="margin-left:4px;">Actual</span>' : ''}</div>
+                <div class="row-sub">${p.id === 'default' ? 'Perfil principal · marcadores, historial y bóveda propios' : 'Entorno 100 % aislado · ventana independiente'}</div>
+              </div>
+              ${!isCur ? `<button class="btn sm primary" data-prof-open="${esc(p.id)}">Abrir</button>` : ''}
+              <button class="btn sm" data-prof-lnk="${esc(p.id)}" title="Crear acceso directo en el Escritorio">Acceso</button>
+              ${!isCur && p.id !== 'default' ? `<button class="act del" data-prof-del="${esc(p.id)}" title="Eliminar perfil y sus datos">${IC_X}</button>` : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+
+      <div class="group group-pad vstack">
+        ${(!hasWork || !hasGaming) ? `
+          <div class="hstack wrap">
+            ${!hasWork ? '<button class="btn sm" id="prof-pre-work">+ Perfil Trabajo</button>' : ''}
+            ${!hasGaming ? '<button class="btn sm" id="prof-pre-gaming">+ Perfil Gaming</button>' : ''}
+          </div>
+        ` : ''}
+        <div class="hstack">
+          <input type="text" id="prof-name-in" placeholder="Nuevo perfil (ej. Estudio, Streaming)..." />
+          <button class="btn primary" id="prof-add">Crear</button>
+        </div>
       </div>
 
       <div class="group group-pad vstack">
@@ -969,6 +1109,26 @@
     `;
 
     document.getElementById('btn-priv-new').onclick = () => send({ cmd: 'new_tab', url: null, private: true });
+    bodyEl.querySelectorAll('[data-prof-open]').forEach(el => el.onclick = (e) => {
+      e.stopPropagation();
+      send({ cmd: 'open_profile_window', id: el.dataset.profOpen });
+    });
+    bodyEl.querySelectorAll('[data-prof-lnk]').forEach(el => el.onclick = (e) => {
+      e.stopPropagation();
+      send({ cmd: 'create_profile_shortcut', id: el.dataset.profLnk });
+    });
+    bodyEl.querySelectorAll('[data-prof-del]').forEach(el => el.onclick = (e) => {
+      e.stopPropagation();
+      send({ cmd: 'delete_profile', id: el.dataset.profDel });
+    });
+    document.getElementById('prof-pre-work')?.addEventListener('click', () => send({ cmd: 'create_profile', name: 'Trabajo', accent: '#64d2ff', open_now: true }));
+    document.getElementById('prof-pre-gaming')?.addEventListener('click', () => send({ cmd: 'create_profile', name: 'Gaming', accent: '#bf5af2', open_now: true }));
+    const addProf = () => {
+      const name = document.getElementById('prof-name-in')?.value.trim();
+      if (name) send({ cmd: 'create_profile', name, accent: colors[profiles.length % colors.length], open_now: true });
+    };
+    document.getElementById('prof-add').onclick = addProf;
+    document.getElementById('prof-name-in').onkeydown = (e) => { if (e.key === 'Enter') addProf(); };
     document.getElementById('btn-sp').onclick = () => send({ cmd: s.split_tab_id ? 'close_split_view' : 'toggle_split_view', target_tab_id: null });
     document.getElementById('btn-swap')?.addEventListener('click', () => send({ cmd: 'swap_split_view' }));
     bodyEl.querySelectorAll('[data-ratio]').forEach(b => b.onclick = () => send({ cmd: 'set_split_ratio', ratio: Number(b.dataset.ratio) }));
@@ -1304,14 +1464,14 @@
     bodyEl.innerHTML = `
       <div class="page-head">
         <h2 class="page-title">Ajustes</h2>
-        <span class="tag Custom">v${esc(s.updater?.current_version || '0.7.2')}</span>
+        <span class="tag Custom">v${esc(s.updater?.current_version || '0.8.0')}</span>
       </div>
 
       <div class="sec-lbl"><span>Actualizaciones automáticas (GitHub)</span></div>
       <div class="group group-pad vstack">
         <div class="hstack" style="justify-content:space-between;">
           <div class="row-main">
-            <div class="row-title">Ferrum Browser v${esc(s.updater?.current_version || '0.7.2')}</div>
+            <div class="row-title">Ferrum Browser v${esc(s.updater?.current_version || '0.8.0')}</div>
             <div class="row-sub wrap">${esc(s.updater?.status_text || 'Verificación automática con firma SHA-256 desde GitHub Releases.')}</div>
           </div>
           ${s.updater?.available ? `<span class="tag ok">v${esc(s.updater.available.version)}</span>` : ''}
@@ -1435,22 +1595,29 @@
       <div class="group group-pad vstack">
         <div class="hstack" style="justify-content:space-between;">
           <div class="row-main">
-            <div class="row-title">Zero-Knowledge Sync sin servidor propio</div>
-            <div class="row-sub wrap">${esc(s.sync?.status_text || (s.sync?.last_sync ? 'Última sync: ' + fmtTime(s.sync.last_sync) : 'Cifra tus datos en tu equipo (Argon2id + AES-256-GCM) antes de subir al Gist privado. Token protegido con Windows DPAPI.'))}</div>
+            <div class="row-title">Zero-Knowledge Sync automático</div>
+            <div class="row-sub wrap">${esc(s.sync?.status_text || (s.sync?.last_sync ? 'Última sync: ' + fmtTime(s.sync.last_sync) : 'Cifra tus datos localmente (Argon2id + AES-256-GCM) antes de subir al Gist privado. Token y clave protegidos con Windows DPAPI.'))}</div>
           </div>
-          ${s.sync?.has_token ? '<span class="tag ok">DPAPI</span>' : ''}
+          ${s.sync?.auto_sync ? (s.sync?.pending_changes ? '<span class="tag Tracker">Pendiente</span>' : '<span class="tag ok">Auto ON</span>') : (s.sync?.has_token ? '<span class="tag ok">DPAPI</span>' : '')}
+        </div>
+        <div class="hstack" style="justify-content:space-between;padding:6px 0;border-top:1px solid rgba(255,255,255,0.06);border-bottom:1px solid rgba(255,255,255,0.06);">
+          <div class="row-main">
+            <div class="row-title">Auto-sincronización en segundo plano</div>
+            <div class="row-sub wrap">Pull al iniciar y Push inteligente al editar marcadores, notas o ajustes</div>
+          </div>
+          <button class="switch ${s.sync?.auto_sync ? 'on' : ''}" id="sw-gist-auto"></button>
         </div>
         <input type="password" id="gist-tok" placeholder="${s.sync?.has_token ? 'Token guardado con DPAPI (escribe para reemplazar)' : 'GitHub Personal Access Token (permiso gist)...'}" />
         <div class="hstack">
           <input type="text" id="gist-id" placeholder="ID del Gist (vacío = crear uno privado al subir)" value="${esc(s.sync?.gist_id || '')}" />
           <button class="btn sm" id="btn-gist-save">Guardar</button>
         </div>
-        <input type="password" id="gist-pass" placeholder="Clave maestra de cifrado E2EE (mín. 6 caracteres)..." />
+        <input type="password" id="gist-pass" placeholder="${s.sync?.has_passphrase ? 'Clave E2EE guardada con DPAPI (deja vacío para usarla)' : 'Clave maestra de cifrado E2EE (mín. 6 caracteres)...'}" />
         <div class="hstack wrap">
           <button class="btn primary" style="flex:1" id="btn-gist-push" ${s.sync?.busy ? 'disabled' : ''}>${s.sync?.busy ? 'Sincronizando...' : 'Subir cifrado (Push)'}</button>
           <button class="btn" style="flex:1" id="btn-gist-pull" ${s.sync?.busy ? 'disabled' : ''}>Descargar (Pull)</button>
         </div>
-        ${s.sync?.has_token ? '<button class="btn sm danger" id="btn-gist-clr">Desconectar y borrar token DPAPI</button>' : ''}
+        ${s.sync?.has_token ? '<button class="btn sm danger" id="btn-gist-clr">Desconectar y borrar credenciales DPAPI</button>' : ''}
       </div>
 
       <div class="sec-lbl"><span>Privacidad y estabilidad</span></div>
@@ -1518,10 +1685,15 @@
       if (keyword && url_template) send({ cmd: 'add_custom_search_engine', keyword, name, url_template });
     };
     bodyEl.querySelectorAll('[data-rm-cse]').forEach(b => b.onclick = () => send({ cmd: 'remove_custom_search_engine', keyword: b.dataset.rmCse }));
+    document.getElementById('sw-gist-auto').onclick = () => {
+      const passphrase = document.getElementById('gist-pass').value;
+      send({ cmd: 'toggle_gist_auto_sync', passphrase: passphrase || null });
+    };
     document.getElementById('btn-gist-save').onclick = () => {
       const token = document.getElementById('gist-tok').value.trim();
       const gist_id = document.getElementById('gist-id').value.trim();
-      send({ cmd: 'save_gist_sync_config', token, gist_id });
+      const passphrase = document.getElementById('gist-pass').value;
+      send({ cmd: 'save_gist_sync_config', token, gist_id, passphrase });
     };
     document.getElementById('btn-gist-push').onclick = () => {
       const passphrase = document.getElementById('gist-pass').value;
@@ -1606,9 +1778,13 @@
       s.custom_search_engines?.length || 0,
       s.memory?.total_mb || 0,
       s.sync?.has_token ? '1' : '0',
+      s.sync?.has_passphrase ? '1' : '0',
+      s.sync?.auto_sync ? '1' : '0',
+      s.sync?.pending_changes ? '1' : '0',
       s.sync?.busy ? '1' : '0',
       s.sync?.gist_id || '',
       s.sync?.status_text || '',
+      (s.profiles || []).map(p => p.id + ':' + p.name).join(','),
       s.accent_theme || '',
       s.newtab_style || '',
       s.site_cookies_host || '',

@@ -13,17 +13,24 @@ const GIST_API_BASE: &str = "https://api.github.com/gists";
 pub struct SyncPushResult {
     pub gist_id: String,
     pub synced_at: u64,
+    pub remote_updated_at: Option<String>,
+    pub silent: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct SyncPullResult {
     pub restored_files: usize,
     pub synced_at: u64,
+    pub remote_updated_at: Option<String>,
+    pub already_up_to_date: bool,
+    pub silent: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct GistResponse {
     id: String,
+    #[serde(default)]
+    updated_at: Option<String>,
     #[serde(default)]
     files: std::collections::HashMap<String, GistFile>,
 }
@@ -139,6 +146,7 @@ pub fn push_encrypted_gist(
     token: &str,
     existing_gist_id: Option<&str>,
     passphrase: &str,
+    silent: bool,
 ) -> Result<SyncPushResult, String> {
     let tok = token.trim();
     if tok.is_empty() {
@@ -166,7 +174,10 @@ pub fn push_encrypted_gist(
     let mut resp = if let Some(gid) = existing_gist_id.filter(|id| is_valid_gist_id(id)) {
         agent
             .patch(&format!("{GIST_API_BASE}/{gid}"))
-            .header("User-Agent", "FerrumBrowser-Sync/0.6")
+            .header(
+                "User-Agent",
+                concat!("FerrumBrowser-Sync/", env!("CARGO_PKG_VERSION")),
+            )
             .header("Accept", "application/vnd.github+json")
             .header("Authorization", &format!("Bearer {tok}"))
             .header("Content-Type", "application/json")
@@ -175,7 +186,10 @@ pub fn push_encrypted_gist(
     } else {
         agent
             .post(GIST_API_BASE)
-            .header("User-Agent", "FerrumBrowser-Sync/0.6")
+            .header(
+                "User-Agent",
+                concat!("FerrumBrowser-Sync/", env!("CARGO_PKG_VERSION")),
+            )
             .header("Accept", "application/vnd.github+json")
             .header("Authorization", &format!("Bearer {tok}"))
             .header("Content-Type", "application/json")
@@ -193,16 +207,21 @@ pub fn push_encrypted_gist(
     Ok(SyncPushResult {
         gist_id: parsed.id,
         synced_at: unix_now(),
+        remote_updated_at: parsed.updated_at,
+        silent,
     })
 }
 
 /// Downloads the encrypted ciphertext blob from a private GitHub Gist, decrypts locally
 /// with `passphrase`, and restores bookmarks/settings/notes/userscripts/vault.
+/// When `skip_if_remote_matches` equals the remote Gist's `updated_at`, returns `already_up_to_date = true`.
 pub fn pull_encrypted_gist(
     data_dir: &Path,
     token: &str,
     gist_id: &str,
     passphrase: &str,
+    skip_if_remote_matches: Option<&str>,
+    silent: bool,
 ) -> Result<SyncPullResult, String> {
     let tok = token.trim();
     if tok.is_empty() {
@@ -219,7 +238,10 @@ pub fn pull_encrypted_gist(
 
     let mut resp = agent
         .get(&format!("{GIST_API_BASE}/{}", gist_id.trim()))
-        .header("User-Agent", "FerrumBrowser-Sync/0.6")
+        .header(
+            "User-Agent",
+            concat!("FerrumBrowser-Sync/", env!("CARGO_PKG_VERSION")),
+        )
         .header("Accept", "application/vnd.github+json")
         .header("Authorization", &format!("Bearer {tok}"))
         .call()
@@ -232,6 +254,19 @@ pub fn pull_encrypted_gist(
     let parsed: GistResponse =
         serde_json::from_str(&raw).map_err(|e| format!("Gist inválido: {e}"))?;
 
+    if let (Some(known), Some(remote)) = (skip_if_remote_matches, parsed.updated_at.as_deref())
+        && !known.is_empty()
+        && known == remote
+    {
+        return Ok(SyncPullResult {
+            restored_files: 0,
+            synced_at: unix_now(),
+            remote_updated_at: parsed.updated_at,
+            already_up_to_date: true,
+            silent,
+        });
+    }
+
     let content = parsed
         .files
         .get(GIST_FILENAME)
@@ -242,6 +277,9 @@ pub fn pull_encrypted_gist(
     Ok(SyncPullResult {
         restored_files,
         synced_at: unix_now(),
+        remote_updated_at: parsed.updated_at,
+        already_up_to_date: false,
+        silent,
     })
 }
 
