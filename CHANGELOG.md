@@ -2,6 +2,12 @@
 
 Todos los cambios notables de **Ferrum Browser** se documentan en este archivo.
 
+## [0.7.2] — 2026-11-30
+
+### Corrección en Modo Twitch Discreto
+- **Eliminado el parpadeo negro y cortes de audio en directos de Twitch:** se reemplazaron los selectores amplios (como `ax-overlay`) por detección estricta exclusiva de los marcadores oficiales de anuncio de video (`video-ad-label` y `video-ad-countdown`) con texto visible, confirmación de 2 ciclos al entrar y 3 al salir.
+- **Aislamiento total respecto a React:** el mini-video usa un atributo `data-ferrum-tw-ad="1"` directo sobre `<video>` y la tarjeta flotante Apple Obsidian se monta en un Shadow DOM cerrado fuera del reproductor de Twitch, evitando cualquier colisión con re-renders de React.
+
 ## [0.7.1] — 2026-11-30
 
 ### Modo Twitch Discreto y endurecimiento de Seguridad

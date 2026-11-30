@@ -1358,6 +1358,7 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
 
   // --- 11. MODO TWITCH DISCRETO (Mini-screen + Auto-Mute + Display Banner Cleanup) ---
   // Strictly gated to *.twitch.tv top-frame so non-Twitch websites incur ZERO overhead.
+  // React-safe: NEVER appends nodes or mutates className inside Twitch's React player tree.
   const IS_TWITCH = window.top === window && /(^|\.)twitch\.tv$/i.test(location.hostname);
   if (IS_TWITCH) {
     const TWITCH_DISCREET_CSS = `
@@ -1377,11 +1378,8 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
         pointer-events: none !important;
       }
 
-      /* Discreet corner mini-screen while SSAI video ad break runs */
-      .__ferrum_tw_ad_active {
-        position: relative !important;
-      }
-      .__ferrum_tw_ad_active video {
+      /* Discreet corner mini-screen via React-safe data attribute directly on <video> */
+      video[data-ferrum-tw-ad="1"] {
         position: absolute !important;
         width: 232px !important;
         height: 130px !important;
@@ -1391,111 +1389,25 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
         top: auto !important;
         border-radius: 12px !important;
         object-fit: cover !important;
-        opacity: 0.44 !important;
+        opacity: 0.45 !important;
         filter: saturate(0.45) brightness(0.84) !important;
         border: 1px solid rgba(255, 255, 255, 0.16) !important;
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.78) !important;
         z-index: 35 !important;
-        transition: opacity 180ms ease, filter 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+        transition: opacity 180ms ease, filter 180ms ease !important;
       }
-      .__ferrum_tw_ad_active video:hover {
-        opacity: 0.88 !important;
+      video[data-ferrum-tw-ad="1"]:hover {
+        opacity: 0.9 !important;
         filter: none !important;
-      }
-      #__ferrum_tw_discreet_card {
-        position: absolute;
-        inset: 0 0 46px 0;
-        z-index: 25;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: radial-gradient(circle at 50% 42%, rgba(22, 22, 30, 0.90), rgba(7, 7, 10, 0.96));
-        pointer-events: none;
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
-      }
-      .__ftw_pill {
-        pointer-events: auto;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 9px;
-        max-width: 340px;
-        padding: 18px 22px;
-        border-radius: 16px;
-        background: rgba(16, 16, 22, 0.92);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-        color: rgba(255, 255, 255, 0.92);
-        text-align: center;
-        backdrop-filter: blur(16px);
-      }
-      .__ftw_badge {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        font-size: 11px;
-        font-weight: 600;
-        letter-spacing: 0.02em;
-        color: #d8b4fe;
-        background: rgba(168, 85, 247, 0.16);
-        border: 1px solid rgba(168, 85, 247, 0.28);
-        border-radius: 999px;
-        padding: 3px 10px;
-      }
-      .__ftw_dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: #bf5af2;
-        box-shadow: 0 0 8px rgba(191, 90, 242, 0.8);
-      }
-      .__ftw_title {
-        font-size: 13.5px;
-        font-weight: 600;
-        color: #fff;
-      }
-      .__ftw_sub {
-        font-size: 11.5px;
-        color: rgba(255, 255, 255, 0.56);
-        line-height: 1.4;
-      }
-      .__ftw_actions {
-        display: flex;
-        gap: 7px;
-        margin-top: 2px;
-      }
-      .__ftw_btn {
-        height: 27px;
-        padding: 0 11px;
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        background: rgba(255, 255, 255, 0.08);
-        color: rgba(255, 255, 255, 0.9);
-        font-family: inherit;
-        font-size: 11.5px;
-        font-weight: 550;
-        cursor: pointer;
-        transition: background 120ms ease;
-      }
-      .__ftw_btn:hover {
-        background: rgba(255, 255, 255, 0.16);
       }
     `;
 
-    const AD_SELECTORS = [
-      '[data-a-target="video-ad-label"]',
-      '[data-a-target="video-ad-countdown"]',
-      '[data-test-selector="ad-banner-default-text"]',
-      '[data-a-target="ax-overlay"]',
-      '[data-a-target="video-ad-info-bar"]',
-      '.video-player [aria-label*="Advertisement" i]',
-      '.video-player [aria-label*="Anuncio" i]',
-      '[data-a-target="video-player"] [aria-label*="Advertisement" i]',
-      '[data-a-target="video-player"] [aria-label*="Anuncio" i]'
-    ].join(',');
+    // Strictly target official Twitch video ad break badges/countdowns ONLY (zero false positives on live streams)
+    const STRICT_AD_SELECTORS = '[data-a-target="video-ad-label"], [data-a-target="video-ad-countdown"]';
 
     let twTimer = null;
     let inAd = false;
+    let hitCount = 0;
     let missCount = 0;
     let activeContainer = null;
     let activeVideo = null;
@@ -1504,92 +1416,168 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     let userExpandedThisBreak = false;
     let userUnmutedThisBreak = false;
 
-    function isVisibleEl(el) {
+    // Isolated closed Shadow DOM host on documentElement for the floating Obsidian status pill
+    let twHost = null;
+    let twShadow = null;
+    let twPill = null;
+    let twCdEl = null;
+    let twMuteBtn = null;
+
+    function ensureTwPill() {
+      if (twPill && twHost && twHost.isConnected) return true;
+      if (!document.documentElement) return false;
+      twHost = document.createElement('div');
+      twHost.id = '__ferrum_tw_discreet_host';
+      twHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483640;';
+      twShadow = twHost.attachShadow({ mode: 'closed' });
+      const st = document.createElement('style');
+      st.textContent = `
+        .pill {
+          position: fixed;
+          transform: translate(-50%, -50%);
+          display: none;
+          flex-direction: column;
+          align-items: center;
+          gap: 8px;
+          max-width: 330px;
+          padding: 16px 20px;
+          border-radius: 16px;
+          background: rgba(14, 14, 20, 0.92);
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          box-shadow: 0 18px 44px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+          color: rgba(255, 255, 255, 0.92);
+          text-align: center;
+          backdrop-filter: blur(16px);
+          pointer-events: auto;
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
+          user-select: none;
+        }
+        .pill.show { display: flex; }
+        .badge {
+          display: inline-flex; align-items: center; gap: 6px;
+          font-size: 11px; font-weight: 600; letter-spacing: 0.02em;
+          color: #d8b4fe; background: rgba(168, 85, 247, 0.16);
+          border: 1px solid rgba(168, 85, 247, 0.28);
+          border-radius: 999px; padding: 3px 10px;
+        }
+        .dot {
+          width: 6px; height: 6px; border-radius: 50%;
+          background: #bf5af2; box-shadow: 0 0 8px rgba(191, 90, 242, 0.8);
+        }
+        .title { font-size: 13.5px; font-weight: 600; color: #fff; }
+        .sub { font-size: 11.5px; color: rgba(255, 255, 255, 0.58); line-height: 1.4; }
+        .actions { display: flex; gap: 7px; margin-top: 2px; }
+        .btn {
+          height: 27px; padding: 0 11px; border-radius: 8px;
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          background: rgba(255, 255, 255, 0.08);
+          color: rgba(255, 255, 255, 0.9);
+          font-family: inherit; font-size: 11.5px; font-weight: 550;
+          cursor: pointer; transition: background 120ms ease;
+        }
+        .btn:hover { background: rgba(255, 255, 255, 0.16); }
+      `;
+      twPill = document.createElement('div');
+      twPill.className = 'pill';
+      twPill.innerHTML = `
+        <span class="badge"><span class="dot"></span>Modo Twitch Discreto</span>
+        <div class="title">Anuncio reducido y silenciado</div>
+        <div class="sub"></div>
+        <div class="actions">
+          <button type="button" class="btn" id="mbtn">Activar sonido</button>
+          <button type="button" class="btn" id="ebtn">Ver normal</button>
+        </div>
+      `;
+      twShadow.appendChild(st);
+      twShadow.appendChild(twPill);
+      document.documentElement.appendChild(twHost);
+
+      twCdEl = twPill.querySelector('.sub');
+      twMuteBtn = twPill.querySelector('#mbtn');
+      const expandBtn = twPill.querySelector('#ebtn');
+      if (twMuteBtn) {
+        twMuteBtn.onclick = (e) => {
+          e.stopPropagation();
+          userUnmutedThisBreak = !userUnmutedThisBreak;
+          if (activeVideo && activeVideo.isConnected) {
+            try { activeVideo.muted = !userUnmutedThisBreak; } catch (_) {}
+          }
+          twMuteBtn.textContent = userUnmutedThisBreak ? 'Silenciar' : 'Activar sonido';
+        };
+      }
+      if (expandBtn) {
+        expandBtn.onclick = (e) => {
+          e.stopPropagation();
+          userExpandedThisBreak = true;
+          if (activeVideo) activeVideo.removeAttribute('data-ferrum-tw-ad');
+          hideTwPill();
+        };
+      }
+      return true;
+    }
+
+    function hideTwPill() {
+      if (twPill) twPill.classList.remove('show');
+    }
+
+    function positionAndShowPill(container, infoText) {
+      if (!ensureTwPill()) return;
+      const r = container.getBoundingClientRect();
+      if (r.width < 320 || r.height < 180 || r.bottom < 40 || r.top > window.innerHeight - 40) {
+        hideTwPill();
+        return;
+      }
+      twPill.style.left = Math.round(r.left + r.width / 2) + 'px';
+      twPill.style.top = Math.round(r.top + Math.max(80, (r.height - 46) / 2)) + 'px';
+      if (twCdEl) {
+        twCdEl.textContent = infoText
+          ? `${infoText} · El stream volverá automáticamente.`
+          : 'Anuncio en esquina inferior derecha · volverá automáticamente.';
+      }
+      if (twMuteBtn) {
+        twMuteBtn.textContent = userUnmutedThisBreak ? 'Silenciar' : 'Activar sonido';
+      }
+      twPill.classList.add('show');
+    }
+
+    function isActiveAdMarker(el) {
       if (!el || !el.isConnected) return false;
+      if (el.closest('.chat-room, [data-a-target="right-column-chat-bar"]')) return false;
+      const txt = (el.textContent || '').trim();
+      if (!txt) return false;
       const st = getComputedStyle(el);
-      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      // Do NOT reject opacity:0 — Twitch fades overlay controls when mouse moves away during a real ad
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      // Reject elements whose ancestor has display:none (width/height === 0)
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     }
 
     function detectTwitchAd() {
-      const nodes = document.querySelectorAll(AD_SELECTORS);
+      const nodes = document.querySelectorAll(STRICT_AD_SELECTORS);
       for (const el of nodes) {
-        if (!isVisibleEl(el)) continue;
+        if (!isActiveAdMarker(el)) continue;
         const container = el.closest(
           '[data-test-selector="video-player__video-container"], .video-player__container, [data-a-target="video-player"], .video-player'
         );
         if (!container) continue;
         const vid = container.querySelector('video');
-        if (!vid) continue;
+        if (!vid || vid.readyState < 1) continue;
         const rect = container.getBoundingClientRect();
         if (rect.width < 320 || rect.height < 180) continue;
         const lbl = container.querySelector('[data-a-target="video-ad-label"]');
         const cd = container.querySelector('[data-a-target="video-ad-countdown"]');
-        const rawText = [lbl?.textContent?.trim(), cd?.textContent?.trim()].filter(Boolean).join(' · ')
-          || (el.textContent || '').trim().slice(0, 64);
+        const rawText = [lbl?.textContent?.trim(), cd?.textContent?.trim()]
+          .filter(Boolean)
+          .join(' · ');
         return { container, video: vid, infoText: rawText };
       }
       return null;
     }
 
-    function ensureCard(container, infoText) {
-      let card = container.querySelector('#__ferrum_tw_discreet_card');
-      if (!card) {
-        card = document.createElement('div');
-        card.id = '__ferrum_tw_discreet_card';
-        card.innerHTML = `
-          <div class="__ftw_pill">
-            <span class="__ftw_badge"><span class="__ftw_dot"></span>Modo Twitch Discreto</span>
-            <div class="__ftw_title">Anuncio reducido y silenciado</div>
-            <div class="__ftw_sub" id="__ftw_cd">El stream volverá automáticamente al terminar.</div>
-            <div class="__ftw_actions">
-              <button type="button" class="__ftw_btn" id="__ftw_mute_btn">Activar sonido</button>
-              <button type="button" class="__ftw_btn" id="__ftw_expand_btn">Ver normal</button>
-            </div>
-          </div>
-        `;
-        container.appendChild(card);
-        const muteBtn = card.querySelector('#__ftw_mute_btn');
-        const expandBtn = card.querySelector('#__ftw_expand_btn');
-        if (muteBtn) {
-          muteBtn.onclick = (e) => {
-            e.stopPropagation();
-            userUnmutedThisBreak = !userUnmutedThisBreak;
-            if (activeVideo) activeVideo.muted = !userUnmutedThisBreak;
-            muteBtn.textContent = userUnmutedThisBreak ? 'Silenciar' : 'Activar sonido';
-          };
-        }
-        if (expandBtn) {
-          expandBtn.onclick = (e) => {
-            e.stopPropagation();
-            userExpandedThisBreak = true;
-            if (activeContainer) activeContainer.classList.remove('__ferrum_tw_ad_active');
-            card.remove();
-          };
-        }
-      }
-      const cdEl = card.querySelector('#__ftw_cd');
-      if (cdEl) {
-        cdEl.textContent = infoText
-          ? `${infoText} · El stream volverá automáticamente.`
-          : 'Anuncio en esquina inferior derecha · volverá automáticamente.';
-      }
-      const muteBtn = card.querySelector('#__ftw_mute_btn');
-      if (muteBtn) {
-        muteBtn.textContent = userUnmutedThisBreak ? 'Silenciar' : 'Activar sonido';
-      }
-    }
-
     function exitAdMode() {
-      if (activeContainer) {
-        activeContainer.classList.remove('__ferrum_tw_ad_active');
-        const card = activeContainer.querySelector('#__ferrum_tw_discreet_card');
-        if (card) card.remove();
-      }
-      document.querySelectorAll('.__ferrum_tw_ad_active').forEach(el => el.classList.remove('__ferrum_tw_ad_active'));
-      const orphan = document.getElementById('__ferrum_tw_discreet_card');
-      if (orphan) orphan.remove();
+      document.querySelectorAll('video[data-ferrum-tw-ad]').forEach(v => v.removeAttribute('data-ferrum-tw-ad'));
+      hideTwPill();
       if (activeVideo && activeVideo.isConnected) {
         try {
           activeVideo.muted = savedMuted;
@@ -1599,6 +1587,7 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
         } catch (_) {}
       }
       inAd = false;
+      hitCount = 0;
       missCount = 0;
       activeContainer = null;
       activeVideo = null;
@@ -1607,11 +1596,19 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     }
 
     function tickTwitchDiscreet() {
-      if (window.__ferrumTwitchDiscreetDisabled || document.visibilityState !== 'visible') return;
+      if (window.__ferrumTwitchDiscreetDisabled) return;
+      if (inAd && activeVideo && !activeVideo.isConnected) {
+        exitAdMode();
+      }
+      if (document.visibilityState !== 'visible') return;
+
       const found = detectTwitchAd();
       if (found) {
         missCount = 0;
         if (!inAd) {
+          hitCount += 1;
+          // Require 2 consecutive ticks (~700ms) so transient mounts never cause a flash
+          if (hitCount < 2) return;
           inAd = true;
           activeContainer = found.container;
           activeVideo = found.video;
@@ -1620,9 +1617,8 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
           userExpandedThisBreak = false;
           userUnmutedThisBreak = false;
         } else {
-          if (activeContainer && activeContainer !== found.container) {
-            activeContainer.classList.remove('__ferrum_tw_ad_active');
-            activeContainer.querySelector('#__ferrum_tw_discreet_card')?.remove();
+          if (activeVideo && activeVideo !== found.video) {
+            activeVideo.removeAttribute('data-ferrum-tw-ad');
           }
           activeContainer = found.container;
           activeVideo = found.video;
@@ -1631,13 +1627,19 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
           try { found.video.muted = true; } catch (_) {}
         }
         if (!userExpandedThisBreak && document.pictureInPictureElement !== found.video) {
-          found.container.classList.add('__ferrum_tw_ad_active');
-          ensureCard(found.container, found.infoText);
+          if (found.video.getAttribute('data-ferrum-tw-ad') !== '1') {
+            found.video.setAttribute('data-ferrum-tw-ad', '1');
+          }
+          positionAndShowPill(found.container, found.infoText);
         }
-      } else if (inAd) {
-        missCount += 1;
-        if (missCount >= 2) {
-          exitAdMode();
+      } else {
+        hitCount = 0;
+        if (inAd) {
+          missCount += 1;
+          // 3 consecutive misses (~1.05s) prevents flicker between back-to-back ads
+          if (missCount >= 3) {
+            exitAdMode();
+          }
         }
       }
     }
@@ -1648,10 +1650,11 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
       if (!enabled) {
         if (twTimer) { clearInterval(twTimer); twTimer = null; }
         exitAdMode();
+        if (twHost) { twHost.remove(); twHost = null; twShadow = null; twPill = null; }
         return;
       }
       if (!twTimer) {
-        twTimer = setInterval(tickTwitchDiscreet, 450);
+        twTimer = setInterval(tickTwitchDiscreet, 350);
       }
       tickTwitchDiscreet();
     };
