@@ -354,6 +354,8 @@ impl BrowserApp {
             snap.windows_registered = self.windows_registered;
             snap.detected_browsers = self.detected_browsers.clone();
             snap.recovered_from_crash = self.recovered_from_crash;
+            snap.accent_theme = self.storage.settings.accent_theme.clone();
+            snap.newtab_style = self.storage.settings.newtab_style.clone();
         }
     }
 
@@ -593,6 +595,18 @@ impl BrowserApp {
                 status_text: self.sync_status.clone(),
             },
             crash_reports_count: self.crash_reports_count,
+            accent_theme: self.storage.settings.accent_theme.clone(),
+            newtab_style: self.storage.settings.newtab_style.clone(),
+            site_cookies_host: if self.site_cookies_host == active_host {
+                self.site_cookies_host.clone()
+            } else {
+                None
+            },
+            site_cookies: if self.site_cookies_host == active_host {
+                self.site_cookies.clone()
+            } else {
+                Vec::new()
+            },
             layout_mode: self.storage.settings.layout_mode,
             vertical_collapsed: self
                 .effective_vertical_collapsed(logical_window_size(&self.window).0),

@@ -307,6 +307,8 @@
   }
 
   window.__ferrumUpdateState = function(s) {
+    const accents = { silver: '#e5e5ea', sapphire: '#64d2ff', emerald: '#30d158', amethyst: '#bf5af2', amber: '#ff9f0a', rose: '#ff375f' };
+    document.documentElement.style.setProperty('--accent', accents[s.accent_theme] || '#e5e5ea');
     document.body.classList.toggle('collapsed', !!s.vertical_collapsed);
 
     wsStrip.innerHTML = '';

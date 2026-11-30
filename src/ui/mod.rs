@@ -152,6 +152,16 @@ pub struct OverlayState {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SiteCookieInfo {
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+    pub is_http_only: bool,
+    pub is_secure: bool,
+    pub is_session: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SyncSnapshot {
     pub has_token: bool,
     pub gist_id: Option<String>,
@@ -187,6 +197,10 @@ pub struct UiState {
     pub memory: MemoryStats,
     pub sync: SyncSnapshot,
     pub crash_reports_count: usize,
+    pub accent_theme: String,
+    pub newtab_style: String,
+    pub site_cookies_host: Option<String>,
+    pub site_cookies: Vec<SiteCookieInfo>,
     pub layout_mode: LayoutMode,
     pub vertical_collapsed: bool,
     pub show_bookmarks_bar: bool,
@@ -235,6 +249,8 @@ pub struct NewTabData {
     pub windows_registered: bool,
     pub detected_browsers: Vec<DetectedBrowser>,
     pub recovered_from_crash: bool,
+    pub accent_theme: String,
+    pub newtab_style: String,
 }
 
 /// Commands sent from trusted internal WebViews (chrome, pwa_chrome, vertical, overlay, divider, panel, newtab) to Rust.
@@ -417,9 +433,35 @@ pub enum IpcCommand {
     AddBookmark {
         title: String,
         url: String,
+        #[serde(default)]
+        folder: Option<String>,
     },
+    UpdateBookmark {
+        id: String,
+        title: String,
+        url: String,
+        #[serde(default)]
+        folder: Option<String>,
+    },
+    ReorderBookmark {
+        from_id: String,
+        to_id: String,
+    },
+    ExportBookmarksHtml,
     RemoveBookmark {
         id: String,
+    },
+    SetAccentTheme {
+        theme: String,
+    },
+    SetNewtabStyle {
+        style: String,
+    },
+    ListSiteCookies,
+    DeleteSiteCookie {
+        name: String,
+        domain: String,
+        path: String,
     },
     ImportBookmarks {
         browser_id: String,

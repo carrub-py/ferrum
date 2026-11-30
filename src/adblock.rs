@@ -878,19 +878,25 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
         }
         #__ferrum_reader_overlay[data-theme="sepia"] { background: #191611; color: #e8dcc8; }
         #__ferrum_reader_overlay[data-theme="light"] { background: #fbfbfd; color: #1d1d1f; }
+        .__fr_prog {
+          position: fixed; top: 0; left: 0; height: 2px; width: 0%;
+          background: rgba(255,255,255,0.65); z-index: 2147483647; transition: width 80ms linear;
+        }
         .__fr_bar {
           position: sticky; top: 0; max-width: 700px; margin: 0 auto 36px;
           padding: 14px 0; display: flex; align-items: center; justify-content: space-between;
+          gap: 8px; flex-wrap: wrap;
           background: inherit; border-bottom: 1px solid rgba(128,128,128,0.18);
           font-family: -apple-system, "Segoe UI", system-ui, sans-serif; font-size: 12px;
         }
-        .__fr_controls { display: flex; gap: 6px; align-items: center; }
+        .__fr_controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
         .__fr_btn {
           border: 1px solid rgba(128,128,128,0.24); background: rgba(128,128,128,0.1);
           color: inherit; border-radius: 999px; padding: 5px 11px; cursor: pointer;
           font-family: inherit; font-size: 12px; font-weight: 500;
         }
         .__fr_btn:hover { background: rgba(128,128,128,0.22); }
+        .__fr_btn.speaking { background: rgba(48,209,88,0.22); border-color: rgba(48,209,88,0.5); }
         .__fr_article { max-width: 660px; margin: 0 auto; font-size: 19px; line-height: 1.75; }
         .__fr_article h1 { font-size: 34px; line-height: 1.2; margin: 0 0 10px; letter-spacing: -0.02em; }
         .__fr_meta { font-family: -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; opacity: 0.55; margin-bottom: 32px; }
@@ -899,9 +905,11 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
         .__fr_article blockquote { margin: 20px 0; padding: 6px 18px; border-left: 3px solid rgba(128,128,128,0.45); opacity: 0.85; font-style: italic; }
         .__fr_article pre { background: rgba(128,128,128,0.12); padding: 14px; border-radius: 10px; overflow-x: auto; font-family: Consolas, monospace; font-size: 14px; }
       </style>
+      <div class="__fr_prog" id="__fr_prog"></div>
       <div class="__fr_bar">
         <span style="opacity:0.65;font-weight:500;">Modo Lectura</span>
         <div class="__fr_controls">
+          <button class="__fr_btn" id="__fr_tts" title="Leer artículo en voz alta">Escuchar</button>
           <button class="__fr_btn" id="__fr_sm">A-</button>
           <button class="__fr_btn" id="__fr_lg">A+</button>
           <button class="__fr_btn" data-th="obsidian">Negro</button>
@@ -918,7 +926,7 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
 
     const art = overlay.querySelector('#__fr_body');
     art.querySelector('h1').textContent = title;
-    art.querySelector('.__fr_meta').textContent = `${location.hostname} · ${readMins} min de lectura`;
+    art.querySelector('.__fr_meta').textContent = `${location.hostname} · ~${readMins} min de lectura · ${wordCount} palabras`;
     if (!blocks.length) {
       const p = document.createElement('p');
       p.textContent = (best.innerText || '').trim().slice(0, 12000) || 'No se detectó texto legible.';
@@ -932,10 +940,37 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     }
 
     let fontSize = 19;
+    let isSpeaking = false;
+    const ttsBtn = overlay.querySelector('#__fr_tts');
+    const progEl = overlay.querySelector('#__fr_prog');
+    overlay.addEventListener('scroll', () => {
+      const max = Math.max(1, overlay.scrollHeight - overlay.clientHeight);
+      progEl.style.width = Math.min(100, Math.round((overlay.scrollTop / max) * 100)) + '%';
+    });
+    const stopSpeech = () => {
+      try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch (_) {}
+      isSpeaking = false;
+      ttsBtn.textContent = 'Escuchar';
+      ttsBtn.classList.remove('speaking');
+    };
+    ttsBtn.onclick = () => {
+      if (!('speechSynthesis' in window)) return;
+      if (isSpeaking) { stopSpeech(); return; }
+      const fullText = title + '. ' + blocks.map(b => b.text).join(' ').slice(0, 16000);
+      const utt = new SpeechSynthesisUtterance(fullText);
+      utt.lang = document.documentElement.lang || 'es-ES';
+      utt.onend = stopSpeech;
+      utt.onerror = stopSpeech;
+      isSpeaking = true;
+      ttsBtn.textContent = 'Detener';
+      ttsBtn.classList.add('speaking');
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(utt);
+    };
     overlay.querySelector('#__fr_sm').onclick = () => { fontSize = Math.max(14, fontSize - 2); art.style.fontSize = fontSize + 'px'; };
     overlay.querySelector('#__fr_lg').onclick = () => { fontSize = Math.min(28, fontSize + 2); art.style.fontSize = fontSize + 'px'; };
     overlay.querySelectorAll('[data-th]').forEach(btn => btn.onclick = () => { overlay.dataset.theme = btn.dataset.th; });
-    const close = () => { overlay.remove(); document.documentElement.style.overflow = ''; };
+    const close = () => { stopSpeech(); overlay.remove(); document.documentElement.style.overflow = ''; };
     overlay.querySelector('#__fr_close').onclick = close;
     window.addEventListener('keydown', function onEsc(e) {
       if (e.key === 'Escape' && document.getElementById('__ferrum_reader_overlay')) {

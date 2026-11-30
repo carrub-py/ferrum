@@ -21,6 +21,7 @@
     --amber: #ff9f0a;
     --purple: #bf5af2;
     --gold: #ffd60a;
+    --accent: #e5e5ea;
     --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
@@ -232,8 +233,8 @@
   .omnibox:hover { background: #17171c; border-color: rgba(255, 255, 255, 0.11); }
   .omnibox:focus-within {
     background: #191920;
-    border-color: rgba(255, 255, 255, 0.24);
-    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.06), var(--specular);
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent), var(--specular);
   }
   .omnibox.private-mode { background: #141019; border-color: rgba(191, 90, 242, 0.28); }
   .omnibox.private-mode:focus-within {
@@ -316,7 +317,7 @@
   .progress-bar.visible { opacity: 1; }
   .progress-bar::after {
     content: ""; display: block; height: 100%; width: 30%;
-    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.72), transparent);
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
     animation: slide-load 1.05s ease-in-out infinite;
   }
   @keyframes slide-load { 0% { transform: translateX(-110%); } 100% { transform: translateX(350%); } }
@@ -630,6 +631,7 @@
   let toastTimer = null;
   let contextGroupId = null;
   const GROUP_COLORS = ['#64d2ff', '#30d158', '#bf5af2', '#ff9f0a', '#ff375f', '#a1a1aa'];
+  const ACCENT_MAP = { silver: '#e5e5ea', sapphire: '#64d2ff', emerald: '#30d158', amethyst: '#bf5af2', amber: '#ff9f0a', rose: '#ff375f' };
 
   const tabsInline = document.getElementById('tabs-inline');
   const compactHost = document.getElementById('compact-tabs-host');
@@ -1023,6 +1025,7 @@
   let lastToast = null;
   window.__ferrumUpdateState = function(next) {
     state = next;
+    document.documentElement.style.setProperty('--accent', ACCENT_MAP[next.accent_theme] || '#e5e5ea');
     document.body.classList.remove('layout-minimal', 'layout-compact', 'layout-vertical');
     document.body.classList.add('layout-' + (next.layout_mode || 'minimal'));
 

@@ -14,6 +14,7 @@ pub struct DetectedBrowser {
 pub struct ImportedBookmark {
     pub title: String,
     pub url: String,
+    pub folder: Option<String>,
 }
 
 pub fn detect_browsers() -> Vec<DetectedBrowser> {
@@ -21,6 +22,9 @@ pub fn detect_browsers() -> Vec<DetectedBrowser> {
         ("chrome", "Google Chrome"),
         ("edge", "Microsoft Edge"),
         ("brave", "Brave Browser"),
+        ("vivaldi", "Vivaldi"),
+        ("opera", "Opera"),
+        ("opera_gx", "Opera GX"),
     ];
     sources
         .iter()
@@ -50,15 +54,20 @@ pub fn read_chromium_bookmarks(browser_id: &str) -> Result<Vec<ImportedBookmark>
     let mut out = Vec::new();
     if let Some(roots) = root.get("roots").and_then(|v| v.as_object()) {
         for node in roots.values() {
-            collect_nodes(node, &mut out);
+            collect_nodes(node, None, true, &mut out);
         }
     }
     Ok(out)
 }
 
-fn collect_nodes(node: &Value, out: &mut Vec<ImportedBookmark>) {
-    if let Some(kind) = node.get("type").and_then(|v| v.as_str())
-        && kind == "url"
+fn collect_nodes(
+    node: &Value,
+    current_folder: Option<&str>,
+    is_root: bool,
+    out: &mut Vec<ImportedBookmark>,
+) {
+    let kind = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "url"
         && let Some(url) = node.get("url").and_then(|v| v.as_str())
         && (url.starts_with("http://") || url.starts_with("https://"))
     {
@@ -75,18 +84,30 @@ fn collect_nodes(node: &Value, out: &mut Vec<ImportedBookmark>) {
                 title
             },
             url: url.to_string(),
+            folder: current_folder.map(|f| f.to_string()),
         });
     }
 
+    let next_folder = if kind == "folder" && !is_root {
+        node.get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .or(current_folder)
+    } else {
+        current_folder
+    };
+
     if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
         for child in children {
-            collect_nodes(child, out);
+            collect_nodes(child, next_folder, false, out);
         }
     }
 }
 
 fn bookmarks_file_for(browser_id: &str) -> Option<PathBuf> {
     let local = dirs::data_local_dir()?;
+    let roaming = dirs::data_dir();
     match browser_id {
         "chrome" => Some(
             local
@@ -112,6 +133,23 @@ fn bookmarks_file_for(browser_id: &str) -> Option<PathBuf> {
                 .join("Default")
                 .join("Bookmarks"),
         ),
+        "vivaldi" => Some(
+            local
+                .join("Vivaldi")
+                .join("User Data")
+                .join("Default")
+                .join("Bookmarks"),
+        ),
+        "opera" => roaming.map(|r| {
+            r.join("Opera Software")
+                .join("Opera Stable")
+                .join("Bookmarks")
+        }),
+        "opera_gx" => roaming.map(|r| {
+            r.join("Opera Software")
+                .join("Opera GX Stable")
+                .join("Bookmarks")
+        }),
         _ => None,
     }
 }
@@ -126,10 +164,12 @@ mod tests {
             "roots": {
                 "bookmark_bar": {
                     "type": "folder",
+                    "name": "Bookmarks bar",
                     "children": [
                         { "type": "url", "name": "Rust", "url": "https://www.rust-lang.org/" },
                         {
                             "type": "folder",
+                            "name": "Dev",
                             "children": [
                                 { "type": "url", "name": "Crates", "url": "https://crates.io/" }
                             ]
@@ -139,9 +179,11 @@ mod tests {
             }
         });
         let mut out = Vec::new();
-        collect_nodes(&sample["roots"]["bookmark_bar"], &mut out);
+        collect_nodes(&sample["roots"]["bookmark_bar"], None, true, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].title, "Rust");
+        assert_eq!(out[0].folder, None);
         assert_eq!(out[1].url, "https://crates.io/");
+        assert_eq!(out[1].folder.as_deref(), Some("Dev"));
     }
 }

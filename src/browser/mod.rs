@@ -57,8 +57,8 @@ use crate::sync::{
 use crate::ui::{
     CHROME_HTML, ClosedTabInfo, DIVIDER_HTML, FindSnapshot, IpcCommand, NEWTAB_HTML, NewTabData,
     OVERLAY_HTML, OverlayState, PANEL_HTML, PWA_CHROME_HTML, PanelTab, PendingLoginPrompt,
-    ShieldSnapshot, SiteInfoSnapshot, SyncSnapshot, TabSummary, UiState, UpdateSnapshot,
-    VERTICAL_HTML, VaultEntrySummary, VaultSnapshot,
+    ShieldSnapshot, SiteCookieInfo, SiteInfoSnapshot, SyncSnapshot, TabSummary, UiState,
+    UpdateSnapshot, VERTICAL_HTML, VaultEntrySummary, VaultSnapshot,
 };
 use crate::updater::{
     CURRENT_VERSION, RELEASES_PAGE_URL, UpdateCheckResult, UpdateInfo, check_for_updates,
@@ -249,6 +249,10 @@ pub enum BrowserEvent {
     },
     UpdateInstallFinished(Result<String, String>),
     MemoryStatsReady(MemoryStats),
+    SiteCookiesLoaded {
+        host: String,
+        cookies: Vec<SiteCookieInfo>,
+    },
     GistSyncPushFinished(Result<SyncPushResult, String>),
     GistSyncPullFinished(Result<SyncPullResult, String>),
     TestTimeout,
@@ -358,6 +362,8 @@ pub struct BrowserApp {
     overlay_selected: usize,
     overlay_rect: (f64, f64),
     memory_stats: MemoryStats,
+    site_cookies_host: Option<String>,
+    site_cookies: Vec<SiteCookieInfo>,
     sync_busy: bool,
     sync_status: Option<String>,
     recovered_from_crash: bool,
@@ -430,6 +436,8 @@ impl BrowserApp {
             windows_registered,
             detected_browsers: detected_browsers.clone(),
             recovered_from_crash,
+            accent_theme: storage.settings.accent_theme.clone(),
+            newtab_style: storage.settings.newtab_style.clone(),
         };
         let last_persisted_blocked = adblock_engine.total_blocked();
         let adblock = Arc::new(RwLock::new(adblock_engine));
@@ -677,6 +685,8 @@ impl BrowserApp {
             overlay_selected: 0,
             overlay_rect: (280.0, 500.0),
             memory_stats: MemoryStats::default(),
+            site_cookies_host: None,
+            site_cookies: Vec::new(),
             sync_busy: false,
             sync_status: None,
             recovered_from_crash,
@@ -1508,6 +1518,21 @@ impl BrowserApp {
             BrowserEvent::StartupUpdateCheck => {
                 if !self.is_pwa_mode && !self.ephemeral_test {
                     self.start_update_check(true);
+                    // Silently auto-refresh community EasyList/EasyPrivacy filters if > 7 days old
+                    let last = self.storage.settings.filter_lists_updated_at;
+                    let week_secs = 7 * 24 * 3600;
+                    if last > 0
+                        && unix_now().saturating_sub(last) >= week_secs
+                        && !self.updating_lists
+                    {
+                        self.updating_lists = true;
+                        let filters_dir = self.storage.filters_dir();
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            let res = download_and_compile_filter_lists(filters_dir);
+                            let _ = proxy.send_event(BrowserEvent::FilterListsUpdated(res));
+                        });
+                    }
                 }
             }
             BrowserEvent::UpdateCheckFinished { silent, result } => {
@@ -1572,6 +1597,11 @@ impl BrowserApp {
                 if self.open_panel == Some(PanelTab::Tasks) {
                     self.ui_dirty = true;
                 }
+            }
+            BrowserEvent::SiteCookiesLoaded { host, cookies } => {
+                self.site_cookies_host = Some(host);
+                self.site_cookies = cookies;
+                self.ui_dirty = true;
             }
             BrowserEvent::GistSyncPushFinished(result) => {
                 self.sync_busy = false;

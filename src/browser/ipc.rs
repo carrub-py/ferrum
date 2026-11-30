@@ -613,20 +613,123 @@ impl BrowserApp {
                 step,
             } => self.run_find(query, case_sensitive, step),
             IpcCommand::ToggleBookmarkCurrent => self.toggle_bookmark_current(),
-            IpcCommand::AddBookmark { title, url } => {
-                self.storage.add_bookmark(&title, &url);
+            IpcCommand::AddBookmark { title, url, folder } => {
+                if self
+                    .storage
+                    .add_bookmark_in_folder(&title, &url, folder.as_deref())
+                {
+                    self.show_toast("Marcador añadido");
+                }
                 self.ui_dirty = true;
+            }
+            IpcCommand::UpdateBookmark {
+                id,
+                title,
+                url,
+                folder,
+            } => {
+                if self
+                    .storage
+                    .update_bookmark(&id, &title, &url, folder.as_deref())
+                {
+                    self.show_toast("Marcador actualizado");
+                }
+                self.ui_dirty = true;
+            }
+            IpcCommand::ReorderBookmark { from_id, to_id } => {
+                self.storage.reorder_bookmark(&from_id, &to_id);
+                self.ui_dirty = true;
+            }
+            IpcCommand::ExportBookmarksHtml => {
+                match self.storage.export_bookmarks_html(&backups_dir()) {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("marcadores.html");
+                        self.show_toast(format!("Marcadores exportados: {name}"));
+                    }
+                    Err(e) => self.show_toast(e),
+                }
             }
             IpcCommand::RemoveBookmark { id } => {
                 self.storage.remove_bookmark(&id);
                 self.ui_dirty = true;
+            }
+            IpcCommand::SetAccentTheme { theme } => {
+                let valid = matches!(
+                    theme.as_str(),
+                    "silver" | "sapphire" | "emerald" | "amethyst" | "amber" | "rose"
+                );
+                if valid {
+                    self.storage.settings.accent_theme = theme;
+                    self.storage.save_settings();
+                    self.refresh_newtab_snapshot(false);
+                    if let Some(tab) = self.active_tab()
+                        && is_internal_url(&tab.url)
+                        && let Some(wv) = &tab.webview
+                    {
+                        let _ = wv.load_url(INTERNAL_NEWTAB_URL);
+                    }
+                    self.ui_dirty = true;
+                }
+            }
+            IpcCommand::SetNewtabStyle { style } => {
+                let valid = matches!(style.as_str(), "obsidian" | "aurora" | "grid" | "minimal");
+                if valid {
+                    self.storage.settings.newtab_style = style;
+                    self.storage.save_settings();
+                    self.refresh_newtab_snapshot(false);
+                    if let Some(tab) = self.active_tab()
+                        && is_internal_url(&tab.url)
+                        && let Some(wv) = &tab.webview
+                    {
+                        let _ = wv.load_url(INTERNAL_NEWTAB_URL);
+                    }
+                    self.ui_dirty = true;
+                }
+            }
+            IpcCommand::ListSiteCookies => {
+                if let Some(tab) = self.active_tab()
+                    && !is_internal_url(&tab.url)
+                    && let Some(wv) = &tab.webview
+                    && let Some(host) = extract_host(&tab.url)
+                {
+                    webview_hooks::list_site_cookies(wv, &tab.url, host, self.proxy.clone());
+                } else {
+                    self.site_cookies_host = None;
+                    self.site_cookies.clear();
+                    self.ui_dirty = true;
+                }
+            }
+            IpcCommand::DeleteSiteCookie { name, domain, path } => {
+                if let Some(tab) = self.active_tab()
+                    && !is_internal_url(&tab.url)
+                    && let Some(wv) = &tab.webview
+                    && let Some(host) = extract_host(&tab.url)
+                {
+                    webview_hooks::delete_single_cookie(
+                        wv,
+                        &tab.url,
+                        host,
+                        &name,
+                        &domain,
+                        &path,
+                        self.proxy.clone(),
+                    );
+                    self.show_toast(format!("Cookie «{name}» eliminada"));
+                }
             }
             IpcCommand::ImportBookmarks { browser_id } => {
                 match read_chromium_bookmarks(&browser_id) {
                     Ok(items) => {
                         let mut added = 0usize;
                         for b in items {
-                            if self.storage.add_bookmark(&b.title, &b.url) {
+                            if self.storage.add_bookmark_in_folder(
+                                &b.title,
+                                &b.url,
+                                b.folder.as_deref(),
+                            ) {
                                 added += 1;
                             }
                         }
@@ -703,6 +806,14 @@ impl BrowserApp {
                 }
                 if panel == PanelTab::Tasks {
                     self.refresh_memory_stats_async();
+                }
+                if panel == PanelTab::Shield
+                    && let Some(tab) = self.active_tab()
+                    && !is_internal_url(&tab.url)
+                    && let Some(wv) = &tab.webview
+                    && let Some(host) = extract_host(&tab.url)
+                {
+                    webview_hooks::list_site_cookies(wv, &tab.url, host, self.proxy.clone());
                 }
                 self.toggle_panel(panel);
             }

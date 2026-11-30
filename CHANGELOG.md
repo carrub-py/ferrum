@@ -2,6 +2,16 @@
 
 Todos los cambios notables de **Ferrum Browser** se documentan en este archivo.
 
+## [0.7.0] — 2026-11-30
+
+### Productividad, personalización y privacidad granular
+- **Marcadores con carpetas, edición inline, reordenado drag & drop y exportación HTML:** organiza marcadores en carpetas con filtros rápidos, edita título/URL/carpeta sin borrar, reordena arrastrando y exporta en formato estándar Netscape HTML.
+- **Importador ampliado con estructura de carpetas:** detecta e importa marcadores (conservando carpetas) desde **Chrome, Edge, Brave, Vivaldi, Opera y Opera GX**.
+- **Temas de acento y estilos de Nueva Pestaña (Apple Obsidian):** elige entre 6 acentos sutiles (*Plata, Zafiro, Esmeralda, Amatista, Ámbar, Rosa*) y 4 fondos de Nueva Pestaña (*Obsidian, Aurora, Cuadrícula, Reloj minimalista*).
+- **Inspector de cookies por sitio:** consulta las cookies activas del sitio actual (nombre, dominio y atributos `HttpOnly`/`Secure`/`Sesión`, sin exponer valores) y elimina cookies individuales en 1 clic desde el panel Escudo.
+- **Modo Lectura mejorado (`Alt+R`):** añade lectura en voz alta (**Escuchar / Detener** vía Web Speech API), contador de palabras + tiempo estimado y barra superior de progreso de lectura.
+- **Mantenimiento automático:** actualización silenciosa semanal de listas comunitarias EasyList/EasyPrivacy/Fanboy y actualización de dependencias Rust (`wry 0.57.4`, `psl 2.1.268`, etc.).
+
 ## [0.6.1] — 2026-11-27
 
 ### Optimización de memoria RAM sin perder fluidez

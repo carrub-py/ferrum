@@ -12,6 +12,7 @@ use crate::browser::{BrowserEvent, ContextMenuAction, ShortcutAction};
 use crate::extensions::ChromiumExtensionInfo;
 use crate::navigation::extract_host;
 use crate::storage::{BrowserStorage, DownloadStatus, generate_id};
+use crate::ui::SiteCookieInfo;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NavState {
@@ -749,6 +750,111 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
             &mut token,
         );
     }
+}
+
+/// Lists cookies for the active site (metadata only — never exposes raw values to UI).
+#[cfg(target_os = "windows")]
+pub fn list_site_cookies(
+    webview: &WebView,
+    site_url: &str,
+    host_label: String,
+    proxy: EventLoopProxy<BrowserEvent>,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use webview2_com::{GetCookiesCompletedHandler, take_pwstr};
+    use windows_core::{BOOL, HSTRING, Interface, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let core = webview.webview();
+    unsafe {
+        let Ok(core2) = core.cast::<ICoreWebView2_2>() else {
+            return;
+        };
+        let Ok(mgr) = core2.CookieManager() else {
+            return;
+        };
+        let uri_h = HSTRING::from(site_url);
+        let _ = mgr.GetCookies(
+            &uri_h,
+            &GetCookiesCompletedHandler::create(Box::new(move |_hr, list_opt| {
+                let mut out = Vec::new();
+                if let Some(list) = list_opt {
+                    let mut count = 0u32;
+                    let _ = list.Count(&mut count);
+                    for i in 0..count.min(80) {
+                        if let Ok(cookie) = list.GetValueAtIndex(i) {
+                            let mut raw_n = PWSTR::null();
+                            let mut raw_d = PWSTR::null();
+                            let mut raw_p = PWSTR::null();
+                            let name = if cookie.Name(&mut raw_n).is_ok() {
+                                take_pwstr(raw_n)
+                            } else {
+                                continue;
+                            };
+                            let domain = if cookie.Domain(&mut raw_d).is_ok() {
+                                take_pwstr(raw_d)
+                            } else {
+                                String::new()
+                            };
+                            let path = if cookie.Path(&mut raw_p).is_ok() {
+                                take_pwstr(raw_p)
+                            } else {
+                                "/".to_string()
+                            };
+                            let mut http_only = BOOL::default();
+                            let mut secure = BOOL::default();
+                            let mut session = BOOL::default();
+                            let _ = cookie.IsHttpOnly(&mut http_only);
+                            let _ = cookie.IsSecure(&mut secure);
+                            let _ = cookie.IsSession(&mut session);
+                            out.push(SiteCookieInfo {
+                                name,
+                                domain,
+                                path,
+                                is_http_only: http_only.as_bool(),
+                                is_secure: secure.as_bool(),
+                                is_session: session.as_bool(),
+                            });
+                        }
+                    }
+                }
+                let _ = proxy.send_event(BrowserEvent::SiteCookiesLoaded {
+                    host: host_label.clone(),
+                    cookies: out,
+                });
+                Ok(())
+            })),
+        );
+    }
+}
+
+/// Deletes a single cookie by name, domain, and path via `ICoreWebView2CookieManager`.
+#[cfg(target_os = "windows")]
+pub fn delete_single_cookie(
+    webview: &WebView,
+    site_url: &str,
+    host_label: String,
+    name: &str,
+    domain: &str,
+    path: &str,
+    proxy: EventLoopProxy<BrowserEvent>,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use windows_core::{HSTRING, Interface};
+    use wry::WebViewExtWindows;
+
+    let core = webview.webview();
+    unsafe {
+        if let Ok(core2) = core.cast::<ICoreWebView2_2>()
+            && let Ok(mgr) = core2.CookieManager()
+        {
+            let n_h = HSTRING::from(name);
+            let d_h = HSTRING::from(domain);
+            let p_h = HSTRING::from(path);
+            let _ = mgr.DeleteCookiesWithDomainAndPath(&n_h, &d_h, &p_h);
+        }
+    }
+    list_site_cookies(webview, site_url, host_label, proxy);
 }
 
 /// Deletes all cookies & web storage for the active site only (via `ICoreWebView2_2::CookieManager`).
@@ -1601,6 +1707,25 @@ pub fn attach_content_hooks(
 }
 #[cfg(not(target_os = "windows"))]
 pub fn attach_accelerator_hooks(_webview: &WebView, _proxy: EventLoopProxy<BrowserEvent>) {}
+#[cfg(not(target_os = "windows"))]
+pub fn list_site_cookies(
+    _webview: &WebView,
+    _site_url: &str,
+    _host_label: String,
+    _proxy: EventLoopProxy<BrowserEvent>,
+) {
+}
+#[cfg(not(target_os = "windows"))]
+pub fn delete_single_cookie(
+    _webview: &WebView,
+    _site_url: &str,
+    _host_label: String,
+    _name: &str,
+    _domain: &str,
+    _path: &str,
+    _proxy: EventLoopProxy<BrowserEvent>,
+) {
+}
 #[cfg(not(target_os = "windows"))]
 pub fn clear_site_cookies(
     _webview: &WebView,

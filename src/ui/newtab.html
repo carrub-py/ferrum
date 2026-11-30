@@ -17,6 +17,7 @@
     --green: #30d158;
     --amber: #ff9f0a;
     --purple: #bf5af2;
+    --accent: #e5e5ea;
     --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
@@ -27,13 +28,29 @@
     padding: 0;
     min-height: 100%;
     background:
-      radial-gradient(760px 300px at 50% -110px, rgba(255, 255, 255, 0.055), transparent 72%),
+      radial-gradient(760px 300px at 50% -110px, color-mix(in srgb, var(--accent) 10%, transparent), transparent 72%),
       var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
     letter-spacing: -0.015em;
     -webkit-font-smoothing: antialiased;
   }
+
+  body.nt-aurora {
+    background:
+      radial-gradient(640px 320px at 20% -60px, color-mix(in srgb, var(--accent) 18%, transparent), transparent 70%),
+      radial-gradient(640px 320px at 82% 8%, rgba(191, 90, 242, 0.11), transparent 72%),
+      var(--bg);
+  }
+  body.nt-grid {
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(720px 280px at 50% -90px, color-mix(in srgb, var(--accent) 13%, transparent), transparent 72%),
+      radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
+    background-size: 100% 100%, 24px 24px;
+  }
+  body.nt-minimal .wordmark { font-size: clamp(44px, 7vw, 64px); font-variant-numeric: tabular-nums; letter-spacing: -0.045em; }
+  body.nt-minimal #recent-sec, body.nt-minimal #closed-sec { display: none !important; }
 
   body.private-page {
     background:
@@ -289,6 +306,19 @@
 
 <script>
   const DATA = __FERRUM_NEWTAB_DATA__;
+  const ACCENT_MAP = { silver: '#e5e5ea', sapphire: '#64d2ff', emerald: '#30d158', amethyst: '#bf5af2', amber: '#ff9f0a', rose: '#ff375f' };
+  document.documentElement.style.setProperty('--accent', ACCENT_MAP[DATA.accent_theme] || '#e5e5ea');
+  if (DATA.newtab_style && !DATA.is_private) {
+    document.body.classList.add('nt-' + DATA.newtab_style);
+  }
+  if (DATA.newtab_style === 'minimal' && !DATA.is_private) {
+    const tickClock = () => {
+      const now = new Date();
+      document.getElementById('wm').textContent = now.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    };
+    tickClock();
+    setInterval(tickClock, 15000);
+  }
   const send = (p) => { try { window.ipc.postMessage(JSON.stringify(p)); } catch (_) {} };
   const esc = (s) => String(s || '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   const engineNames = { duckduckgo: 'DuckDuckGo', google: 'Google', brave: 'Brave Search', startpage: 'Startpage', bing: 'Bing' };

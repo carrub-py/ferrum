@@ -33,6 +33,8 @@ pub struct Bookmark {
     pub id: String,
     pub title: String,
     pub url: String,
+    #[serde(default)]
+    pub folder: Option<String>,
     pub created_at: u64,
 }
 
@@ -181,6 +183,10 @@ pub struct BrowserSettings {
     pub allowlisted_domains: Vec<String>,
     pub custom_blocked_domains: Vec<String>,
     pub custom_search_engines: Vec<CustomSearchEngine>,
+    #[serde(default = "default_accent_theme")]
+    pub accent_theme: String,
+    #[serde(default = "default_newtab_style")]
+    pub newtab_style: String,
     #[serde(default = "default_true")]
     pub onboarding_completed: bool,
     pub gist_token_dpapi: Option<String>,
@@ -192,6 +198,14 @@ pub struct BrowserSettings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_accent_theme() -> String {
+    "silver".to_string()
+}
+
+fn default_newtab_style() -> String {
+    "obsidian".to_string()
 }
 
 impl Default for BrowserSettings {
@@ -221,6 +235,8 @@ impl Default for BrowserSettings {
             allowlisted_domains: Vec::new(),
             custom_blocked_domains: Vec::new(),
             custom_search_engines: Vec::new(),
+            accent_theme: default_accent_theme(),
+            newtab_style: default_newtab_style(),
             onboarding_completed: true,
             gist_token_dpapi: None,
             gist_sync_id: None,
@@ -524,6 +540,7 @@ impl BrowserStorage {
                 id: generate_id("bm"),
                 title: clean_title,
                 url: url.to_string(),
+                folder: None,
                 created_at: unix_now(),
             });
             self.save_bookmarks();
@@ -531,7 +548,7 @@ impl BrowserStorage {
         }
     }
 
-    pub fn add_bookmark(&mut self, title: &str, url: &str) -> bool {
+    pub fn add_bookmark_in_folder(&mut self, title: &str, url: &str, folder: Option<&str>) -> bool {
         if url.trim().is_empty() || is_internal_url(url) {
             return false;
         }
@@ -548,14 +565,119 @@ impl BrowserStorage {
         } else {
             title.trim().to_string()
         };
+        let clean_folder = folder
+            .map(|f| f.trim().chars().take(36).collect::<String>())
+            .filter(|f| !f.is_empty());
         self.bookmarks.push(Bookmark {
             id: generate_id("bm"),
             title: clean_title,
             url: url.trim().to_string(),
+            folder: clean_folder,
             created_at: unix_now(),
         });
         self.save_bookmarks();
         true
+    }
+
+    pub fn update_bookmark(
+        &mut self,
+        id: &str,
+        title: &str,
+        url: &str,
+        folder: Option<&str>,
+    ) -> bool {
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty() || is_internal_url(trimmed_url) {
+            return false;
+        }
+        let Some(bm) = self.bookmarks.iter_mut().find(|b| b.id == id) else {
+            return false;
+        };
+        let clean_title = if title.trim().is_empty() {
+            trimmed_url.to_string()
+        } else {
+            title.trim().to_string()
+        };
+        bm.title = clean_title;
+        bm.url = trimmed_url.to_string();
+        bm.folder = folder
+            .map(|f| f.trim().chars().take(36).collect::<String>())
+            .filter(|f| !f.is_empty());
+        self.save_bookmarks();
+        true
+    }
+
+    pub fn reorder_bookmark(&mut self, from_id: &str, to_id: &str) {
+        let Some(from_idx) = self.bookmarks.iter().position(|b| b.id == from_id) else {
+            return;
+        };
+        let Some(to_idx) = self.bookmarks.iter().position(|b| b.id == to_id) else {
+            return;
+        };
+        if from_idx == to_idx {
+            return;
+        }
+        let item = self.bookmarks.remove(from_idx);
+        let insert_idx = to_idx.min(self.bookmarks.len());
+        self.bookmarks.insert(insert_idx, item);
+        self.save_bookmarks();
+    }
+
+    /// Exports all bookmarks in standard Netscape Bookmark HTML format (importable by any browser).
+    pub fn export_bookmarks_html(&self, out_dir: &std::path::Path) -> Result<PathBuf, String> {
+        let esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
+        let mut html = String::from(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <TITLE>Marcadores de Ferrum Browser</TITLE>\n\
+             <H1>Marcadores de Ferrum Browser</H1>\n<DL><p>\n",
+        );
+
+        let mut folders: Vec<String> = Vec::new();
+        for b in &self.bookmarks {
+            if let Some(f) = &b.folder
+                && !folders.contains(f)
+            {
+                folders.push(f.clone());
+            }
+        }
+
+        for b in self.bookmarks.iter().filter(|b| b.folder.is_none()) {
+            html.push_str(&format!(
+                "    <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                esc(&b.url),
+                b.created_at,
+                esc(&b.title)
+            ));
+        }
+
+        for folder in folders {
+            html.push_str(&format!("    <DT><H3>{}</H3>\n    <DL><p>\n", esc(&folder)));
+            for b in self
+                .bookmarks
+                .iter()
+                .filter(|b| b.folder.as_deref() == Some(folder.as_str()))
+            {
+                html.push_str(&format!(
+                    "        <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                    esc(&b.url),
+                    b.created_at,
+                    esc(&b.title)
+                ));
+            }
+            html.push_str("    </DL><p>\n");
+        }
+        html.push_str("</DL><p>\n");
+
+        let _ = fs::create_dir_all(out_dir);
+        let target = out_dir.join(format!("ferrum_marcadores_{}.html", unix_now()));
+        fs::write(&target, html).map_err(|e| format!("Error exportando marcadores HTML: {e}"))?;
+        Ok(target)
     }
 
     pub fn remove_bookmark(&mut self, id: &str) {
@@ -914,36 +1036,42 @@ fn default_bookmarks() -> Vec<Bookmark> {
             id: "bm_rust".into(),
             title: "Rust Lang".into(),
             url: "https://www.rust-lang.org/".into(),
+            folder: Some("Dev".into()),
             created_at: now,
         },
         Bookmark {
             id: "bm_ddg".into(),
             title: "DuckDuckGo".into(),
             url: "https://duckduckgo.com/".into(),
+            folder: None,
             created_at: now,
         },
         Bookmark {
             id: "bm_github".into(),
             title: "GitHub".into(),
             url: "https://github.com/".into(),
+            folder: Some("Dev".into()),
             created_at: now,
         },
         Bookmark {
             id: "bm_wiki".into(),
             title: "Wikipedia".into(),
             url: "https://es.wikipedia.org/".into(),
+            folder: None,
             created_at: now,
         },
         Bookmark {
             id: "bm_crates".into(),
             title: "crates.io".into(),
             url: "https://crates.io/".into(),
+            folder: Some("Dev".into()),
             created_at: now,
         },
         Bookmark {
             id: "bm_youtube".into(),
             title: "YouTube".into(),
             url: "https://www.youtube.com/".into(),
+            folder: None,
             created_at: now,
         },
     ]
@@ -1018,6 +1146,33 @@ mod tests {
             assert_eq!(sess.tabs.len(), 1);
             assert!(sess.tabs[0].pinned);
             assert!(store.settings.workspaces[1].isolated_container);
+        }
+
+        {
+            let mut store = BrowserStorage::load_from_dir(dir.clone());
+            assert!(store.add_bookmark_in_folder("Docs", "https://docs.rs/", Some("Dev")));
+            let added_id = store
+                .bookmarks
+                .iter()
+                .find(|b| b.url == "https://docs.rs/")
+                .unwrap()
+                .id
+                .clone();
+            assert!(store.update_bookmark(&added_id, "Docs.rs", "https://docs.rs/", Some("Rust")));
+            assert_eq!(
+                store
+                    .bookmarks
+                    .iter()
+                    .find(|b| b.id == added_id)
+                    .unwrap()
+                    .folder
+                    .as_deref(),
+                Some("Rust")
+            );
+            let exported = store.export_bookmarks_html(&dir).unwrap();
+            let html = fs::read_to_string(exported).unwrap();
+            assert!(html.contains("Docs.rs"));
+            assert!(html.contains("<H3>Rust</H3>"));
         }
 
         let _ = fs::remove_dir_all(&dir);
