@@ -2,6 +2,26 @@
 
 Todos los cambios notables de **Ferrum Browser** se documentan en este archivo.
 
+## [0.9.0] — 2026-12-01
+
+### Auditoría Integral de Seguridad, Rendimiento, Memoria y UX
+- **Blindaje de Seguridad IPC y Aislamiento de Orígenes:**
+  - **Prevención de XSS/RCE en `newtab` y descargas:** escapado estricto de `<`, `>`, `&`, `\u2028` y `\u2029` al inyectar datos iniciales en `<script>` y resolución de `OpenDownload` / `RevealDownload` exclusivamente por ID interno verificado en memoria (nunca rutas arbitrarias por IPC).
+  - **Puente por pestaña a prueba de manipulación:** nonce criptográfico individual de 128 bits por pestaña, captura temprana de `window.ipc.postMessage` antes de cualquier script web, derivación estricta del `host` desde Rust (`host_cell`), validación anti-inyección de selectores CSS cosméticos y bloqueo de `data:image/svg+xml` / esquemas ofuscados.
+  - **Bóveda y autocompletado endurecidos (PSL + HTTPS + OWASP CSV):** coincidencia de credenciales basada en la **Mozilla Public Suffix List (`psl`)** (evita fugas entre subdominios multi-tenant como `github.io` o `pages.dev`), exigencia de HTTPS (o `localhost`) antes de inyectar contraseñas mediante IIFE efímera sin globales, rotación automática de contraseñas existentes, sanitización contra inyección de fórmulas CSV y limpieza `zeroize` en respaldos y portapapeles.
+- **Memoria Win32, Portapapeles Seguro y Hooks COM Nativos:**
+  - **Portapapeles blindado (`GlobalSize` + Exclusión `Win+V`/Cloud):** corrección de lectura fuera de límites (`GlobalSize`), liberación garantizada (`GlobalFree`) y exclusión automática de contraseñas copiadas del Historial del Portapapeles de Windows (`Win+V`) y sincronización en la nube.
+  - **Permisos nativos por sitio + Cámara/Micrófono independientes:** hook COM nativo `ICoreWebView2::add_PermissionRequested` por origen (`SetSavesInProfile(false)`) con selectores por sitio desde el candado de la barra y separación de **Cámara** y **Micrófono**.
+  - **Bloqueos de instancia a nivel de kernel (`.instance.oslock`):** archivo con `share_mode(0)` liberado automáticamente por Windows ante cierres forzosos, protección contra borrado de perfiles abiertos en otra ventana, límite de lectura TCP anti-DoS (32 KiB) y verificación de PID vivo (`STILL_ACTIVE`) en sesiones multiventana (`--new-window`).
+- **Rendimiento de IPC, Red y Motor de Búsqueda en Página:**
+  - **Separación `ChromeState` (~3 KB) vs `UiState` del panel:** la barra superior y la barra vertical ya no serializan historial, notas, analíticas ni userscripts en cada evento; `RequestBlocked` y progreso de descargas aplican throttling inteligente.
+  - **Descarga completa de EasyList (~22 MB):** ampliación del límite de cuerpo HTTP en `ureq 3.5` (antes truncaba silenciosamente listas > 10 MiB), detección de terceros con `psl`, importación por lotes `O(N)` de marcadores (incluyendo `Profile 1..8` de navegadores Chromium) y medición real de RAM en procesos WebView2 AppContainer (`PROCESS_QUERY_LIMITED_INFORMATION`).
+  - **Búsqueda en página sin mutar el DOM (`CSS.highlights`):** resaltado nativo con la API `Highlight` de Chromium para no romper aplicaciones React/Next/Vue, y Modo Lectura / tarjeta Twitch compatibles con sitios con CSP `TrustedHTML`.
+- **Teclados en Español/LatAm, Vista Dividida y Pulido Nativo Windows 11:**
+  - **Soporte completo para `AltGr` (`@`, `#`, `|`, `~`, `\`, `{`, `}`):** detección de `VK_RMENU` para no interceptar combinaciones `AltGr`, nuevos atajos estándar (`Alt+D` / `F6` barra, `Alt+Shift+D` OLED, `Ctrl+Shift+R` / `Ctrl+F5` recarga sin caché, `F3` / `Ctrl+G` buscar siguiente, `Ctrl+PgUp/PgDn`, `Esc` cierra panel y botones laterales del ratón Atrás/Adelante).
+  - **Correcciones en Vista Dividida y Contenedores:** promoción limpia de la pestaña secundaria al cerrar la principal, pantalla completa HTML5 funcional en ambos paneles, captura de puntero (`setPointerCapture`) al arrastrar divisores, re-aislamiento inmediato al mover pestañas entre Espacios y limpieza multi-contenedor.
+  - **Manifiesto Win32 incrustado y binario LTO:** `PerMonitorV2` DPI, `SegmentHeap`, `longPathAware`, `ComCtl32 v6`, selección nativa en Explorer (`SHOpenFolderAndSelectItems`), navegación por teclado en `Ctrl+K`, búsqueda sobre los 3.000 registros de historial y compilación Release con `lto = true`, `codegen-units = 1` y `strip = true`.
+
 ## [0.8.0] — 2026-11-30
 
 ### Perfiles independientes, Auto-Sync E2EE y Analítica de Privacidad

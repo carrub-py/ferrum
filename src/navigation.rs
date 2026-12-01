@@ -92,14 +92,51 @@ pub fn extract_host(raw: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
-/// Returns true for dangerous script-execution or HTML-injection schemes that should
-/// never be navigated to directly from external links, popups, or the omnibox.
+/// Returns the Mozilla Public Suffix List registrable domain (`eTLD+1`), e.g.:
+/// - `sub.github.com` -> `Some("github.com")`
+/// - `shop.bbc.co.uk` -> `Some("bbc.co.uk")`
+/// - `app.github.io`  -> `Some("app.github.io")` (since `github.io` is a multi-tenant public suffix!)
+/// - `github.io`      -> `None` (public suffix itself is not registrable)
+pub fn registrable_domain(host: &str) -> Option<String> {
+    let clean = host
+        .trim()
+        .trim_start_matches("www.")
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    psl::domain(clean.as_bytes())
+        .and_then(|d| std::str::from_utf8(d.as_bytes()).ok().map(String::from))
+}
+
+/// Returns true for dangerous script-execution, SVG/HTML-injection, or control-obfuscated schemes
+/// that should never be navigated to directly from external links, popups, bookmarks, or omnibox.
 pub fn is_dangerous_scheme(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || lower.starts_with("data:text/html")
-        || lower.starts_with("data:application/xhtml")
+    // Strip ASCII control characters & whitespace that WHATWG URL parsers ignore inside schemes ("java\tscript:")
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| *c > '\x1f' && !c.is_whitespace())
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    if cleaned.starts_with("javascript:")
+        || cleaned.starts_with("vbscript:")
+        || cleaned.starts_with("jscript:")
+    {
+        return true;
+    }
+    if let Some(rest) = cleaned.strip_prefix("data:") {
+        let safe_raster = rest.starts_with("image/png")
+            || rest.starts_with("image/jpeg")
+            || rest.starts_with("image/jpg")
+            || rest.starts_with("image/gif")
+            || rest.starts_with("image/webp")
+            || rest.starts_with("image/avif");
+        return !safe_raster;
+    }
+    false
 }
 
 /// Detects Internationalized Domain Name (IDN) Punycode labels (`xn--...`) commonly
@@ -503,11 +540,25 @@ mod tests {
     fn blocks_dangerous_schemes_and_detects_punycode_and_twitch() {
         assert!(is_dangerous_scheme("javascript:alert(1)"));
         assert!(is_dangerous_scheme("  JAVASCRIPT:void(0)"));
+        assert!(is_dangerous_scheme("java\t\nscript:alert(1)"));
         assert!(is_dangerous_scheme("vbscript:msgbox(1)"));
         assert!(is_dangerous_scheme(
             "data:text/html,<script>alert(1)</script>"
         ));
+        assert!(is_dangerous_scheme(
+            "data:image/svg+xml,<svg onload=alert(1)>"
+        ));
+        assert!(!is_dangerous_scheme("data:image/png;base64,iVBORw0KGgo="));
         assert!(!is_dangerous_scheme("https://example.com"));
+        assert_eq!(
+            registrable_domain("sub.bbc.co.uk").as_deref(),
+            Some("bbc.co.uk")
+        );
+        assert_eq!(
+            registrable_domain("app.github.io").as_deref(),
+            Some("app.github.io")
+        );
+        assert_eq!(registrable_domain("github.io"), None);
         assert!(resolve_cli_target("javascript:alert(1)", true, true).is_none());
         assert!(
             resolve_omnibox_input("javascript:alert(1)", SearchEngine::DuckDuckGo, true, true)

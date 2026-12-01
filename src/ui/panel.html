@@ -366,6 +366,8 @@
   const send = (p) => { try { window.ipc.postMessage(JSON.stringify(p)); } catch (_) {} };
   let state = null;
   let query = '';
+  let cmdSelectedIdx = 0;
+  let histSearchTimer = null;
   let confirmClearHist = false;
   let confirmClearAll = false;
   let confirmExecDlId = null;
@@ -374,7 +376,7 @@
   let draggedBmId = null;
   const ACCENT_MAP = { silver: '#e5e5ea', sapphire: '#64d2ff', emerald: '#30d158', amethyst: '#bf5af2', amber: '#ff9f0a', rose: '#ff375f' };
   const IC_EDIT = '<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
-  const DANGEROUS_EXT_RE = /\.(exe|msi|bat|cmd|ps1|vbs|vbe|js|jse|wsf|scr|com|pif|hta|lnk|reg|dll)$/i;
+  const DANGEROUS_EXT_RE = /\.(exe|msi|msp|msix|appx|appinstaller|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|scr|com|pif|hta|lnk|reg|dll|cpl|msc|jar|iso|img|vhd|vhdx|chm|scf|url|cab)$/i;
   const bodyEl = document.getElementById('panel-body');
 
   const IC_X = '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>';
@@ -388,7 +390,8 @@
 
   document.querySelectorAll('.rbtn[data-tab]').forEach(btn => {
     btn.onclick = () => {
-      query = ''; confirmClearHist = false; confirmClearAll = false;
+      if (state?.history_search_query) send({ cmd: 'search_history', query: '' });
+      query = ''; cmdSelectedIdx = 0; confirmClearHist = false; confirmClearAll = false;
       send({ cmd: 'toggle_panel', panel: btn.dataset.tab });
     };
   });
@@ -405,11 +408,13 @@
     return same ? 'Hoy ' + hm : d.toLocaleDateString('es-ES', { day: '2-digit', month: 'short' }) + ' · ' + hm;
   };
 
-  function bindSearch(id) {
+  function bindSearch(id, onExtra) {
     const inp = document.getElementById(id);
     if (!inp) return;
     inp.oninput = (e) => {
       query = e.target.value;
+      cmdSelectedIdx = 0;
+      if (onExtra) onExtra(query);
       render();
       const el = document.getElementById(id);
       if (el) { el.focus(); el.setSelectionRange(query.length, query.length); }
@@ -438,7 +443,7 @@
       { label: 'Copiar enlace limpio (sin rastreo)', kbd: 'Ctrl+Shift+C', run: () => send({ cmd: 'copy_clean_url' }) },
       { label: 'Traducir página actual al español', kbd: '', run: () => send({ cmd: 'translate_current_page' }) },
       { label: 'Modo Lectura sin distracciones', kbd: 'Alt+R', run: () => send({ cmd: 'toggle_reader_mode' }) },
-      { label: 'Modo Oscuro OLED inteligente', kbd: 'Alt+D', run: () => send({ cmd: 'toggle_force_dark' }) },
+      { label: 'Modo Oscuro OLED inteligente', kbd: 'Alt+Shift+D', run: () => send({ cmd: 'toggle_force_dark' }) },
       { label: 'Gestionar perfiles independientes', kbd: '', run: () => send({ cmd: 'toggle_panel', panel: 'workspaces' }) },
       { label: 'Alternar Modo Twitch Discreto', kbd: '', run: () => send({ cmd: 'toggle_twitch_discreet' }) },
       { label: 'Alternar bloqueador de popups', kbd: '', run: () => send({ cmd: 'toggle_block_popups' }) },
@@ -458,15 +463,26 @@
     const matchBm = s.bookmarks.filter(b => q && (b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q))).slice(0, 6);
     const matchHist = s.history.filter(h => q && (h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q))).slice(0, 6);
 
+    const cmdRunners = [];
+    const regRunner = (fn) => { const idx = cmdRunners.length; cmdRunners.push(fn); return idx; };
+    const tabRows = matchTabs.map(t => ({ t, cidx: regRunner(() => { send({ cmd: 'switch_tab', id: t.id }); send({ cmd: 'close_panel' }); }) }));
+    const actRows = actions.map(a => ({ a, cidx: regRunner(() => a.run()) }));
+    const bmRows = matchBm.map(b => ({ b, cidx: regRunner(() => { send({ cmd: 'open_url', url: b.url, new_tab: false }); send({ cmd: 'close_panel' }); }) }));
+    const histRows = matchHist.map(h => ({ h, cidx: regRunner(() => { send({ cmd: 'open_url', url: h.url, new_tab: false }); send({ cmd: 'close_panel' }); }) }));
+
+    if (cmdRunners.length > 0 && cmdSelectedIdx >= cmdRunners.length) {
+      cmdSelectedIdx = 0;
+    }
+
     bodyEl.innerHTML = `
       <div class="page-head"><h2 class="page-title">Comandos</h2></div>
-      <input type="text" id="cmd-q" placeholder="Buscar pestañas, marcadores o comandos..." value="${esc(query)}" autofocus />
+      <input type="text" id="cmd-q" placeholder="Buscar pestañas, marcadores o comandos (↑↓ Enter)..." value="${esc(query)}" autofocus />
 
-      ${matchTabs.length ? `
-        <div class="sec-lbl"><span>Pestañas abiertas</span><span>${matchTabs.length}</span></div>
+      ${tabRows.length ? `
+        <div class="sec-lbl"><span>Pestañas abiertas</span><span>${tabRows.length}</span></div>
         <div class="group">
-          ${matchTabs.map(t => `
-            <div class="g-row clickable ${t.id === s.active_tab_id ? 'selected' : ''}" data-sw="${t.id}">
+          ${tabRows.map(({ t, cidx }) => `
+            <div class="g-row clickable ${cidx === cmdSelectedIdx ? 'selected' : ''}" data-cidx="${cidx}">
               <div class="row-main">
                 <div class="row-title">${esc(t.title)}</div>
                 <div class="row-sub">${t.is_private ? 'Privada · ' : ''}${t.is_hibernated ? 'Hibernada · ' : ''}${esc(t.host || t.display_url)}</div>
@@ -479,29 +495,55 @@
 
       <div class="sec-lbl"><span>Acciones</span></div>
       <div class="group">
-        ${actions.map((a, i) => `
-          <div class="g-row clickable" data-act="${i}">
+        ${actRows.map(({ a, cidx }) => `
+          <div class="g-row clickable ${cidx === cmdSelectedIdx ? 'selected' : ''}" data-cidx="${cidx}">
             <div class="row-main"><div class="row-title">${esc(a.label)}</div></div>
             ${a.kbd ? `<kbd>${esc(a.kbd)}</kbd>` : ''}
           </div>
         `).join('')}
       </div>
 
-      ${matchBm.length ? `
+      ${bmRows.length ? `
         <div class="sec-lbl"><span>Marcadores</span></div>
-        <div class="group">${matchBm.map(b => `<div class="g-row clickable" data-open="${esc(b.url)}"><div class="row-main"><div class="row-title">${esc(b.title)}</div><div class="row-sub">${esc(b.url)}</div></div></div>`).join('')}</div>
+        <div class="group">${bmRows.map(({ b, cidx }) => `<div class="g-row clickable ${cidx === cmdSelectedIdx ? 'selected' : ''}" data-cidx="${cidx}"><div class="row-main"><div class="row-title">${esc(b.title)}</div><div class="row-sub">${esc(b.url)}</div></div></div>`).join('')}</div>
       ` : ''}
-      ${matchHist.length ? `
+      ${histRows.length ? `
         <div class="sec-lbl"><span>Historial</span></div>
-        <div class="group">${matchHist.map(h => `<div class="g-row clickable" data-open="${esc(h.url)}"><div class="row-main"><div class="row-title">${esc(h.title)}</div><div class="row-sub">${esc(h.url)}</div></div></div>`).join('')}</div>
+        <div class="group">${histRows.map(({ h, cidx }) => `<div class="g-row clickable ${cidx === cmdSelectedIdx ? 'selected' : ''}" data-cidx="${cidx}"><div class="row-main"><div class="row-title">${esc(h.title)}</div><div class="row-sub">${esc(h.url)}</div></div></div>`).join('')}</div>
       ` : ''}
     `;
 
     bindSearch('cmd-q');
-    bodyEl.querySelectorAll('[data-sw]').forEach(el => el.onclick = () => send({ cmd: 'switch_tab', id: Number(el.dataset.sw) }));
+    const cmdInput = document.getElementById('cmd-q');
+    if (cmdInput) {
+      cmdInput.onkeydown = (e) => {
+        if (e.key === 'ArrowDown' && cmdRunners.length) {
+          e.preventDefault();
+          cmdSelectedIdx = (cmdSelectedIdx + 1) % cmdRunners.length;
+          bodyEl.querySelectorAll('[data-cidx]').forEach(el => {
+            const active = Number(el.dataset.cidx) === cmdSelectedIdx;
+            el.classList.toggle('selected', active);
+            if (active) el.scrollIntoView({ block: 'nearest' });
+          });
+        } else if (e.key === 'ArrowUp' && cmdRunners.length) {
+          e.preventDefault();
+          cmdSelectedIdx = (cmdSelectedIdx + cmdRunners.length - 1) % cmdRunners.length;
+          bodyEl.querySelectorAll('[data-cidx]').forEach(el => {
+            const active = Number(el.dataset.cidx) === cmdSelectedIdx;
+            el.classList.toggle('selected', active);
+            if (active) el.scrollIntoView({ block: 'nearest' });
+          });
+        } else if (e.key === 'Enter' && cmdRunners.length) {
+          e.preventDefault();
+          cmdRunners[cmdSelectedIdx]?.();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          send({ cmd: 'close_panel' });
+        }
+      };
+    }
+    bodyEl.querySelectorAll('[data-cidx]').forEach(el => el.onclick = () => cmdRunners[Number(el.dataset.cidx)]?.());
     bodyEl.querySelectorAll('[data-sp]').forEach(b => b.onclick = (e) => { e.stopPropagation(); send({ cmd: 'toggle_split_view', target_tab_id: Number(b.dataset.sp) }); });
-    bodyEl.querySelectorAll('[data-act]').forEach(el => el.onclick = () => actions[Number(el.dataset.act)]?.run());
-    bodyEl.querySelectorAll('[data-open]').forEach(el => el.onclick = () => send({ cmd: 'open_url', url: el.dataset.open, new_tab: false }));
   }
 
   function renderShield(s) {
@@ -710,11 +752,12 @@
         </div>
       </div>
 
-      <div class="sec-lbl"><span>Permisos</span></div>
+      <div class="sec-lbl"><span>Permisos globales predeterminados</span></div>
       <div class="group">
         <div class="g-row"><div class="row-main"><div class="row-title">Notificaciones</div></div><select data-perm="notifications">${permOpts(sh.permissions.notifications)}</select></div>
         <div class="g-row"><div class="row-main"><div class="row-title">Ubicación</div></div><select data-perm="geolocation">${permOpts(sh.permissions.geolocation)}</select></div>
-        <div class="g-row"><div class="row-main"><div class="row-title">Cámara y micrófono</div></div><select data-perm="camera_mic">${permOpts(sh.permissions.camera_mic)}</select></div>
+        <div class="g-row"><div class="row-main"><div class="row-title">Cámara</div></div><select data-perm="camera">${permOpts(sh.permissions.camera)}</select></div>
+        <div class="g-row"><div class="row-main"><div class="row-title">Micrófono</div></div><select data-perm="microphone">${permOpts(sh.permissions.microphone)}</select></div>
         <div class="g-row"><div class="row-main"><div class="row-title">Sensores</div></div><select data-perm="sensors">${permOpts(sh.permissions.sensors)}</select></div>
         <div class="g-row"><div class="row-main"><div class="row-title">Portapapeles</div></div><select data-perm="clipboard">${permOpts(sh.permissions.clipboard)}</select></div>
       </div>
@@ -1281,12 +1324,13 @@
     const q = query.toLowerCase();
     const filtered = s.history.filter(h => !q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q));
     const closed = (s.closed_tabs || []).filter(c => !q || c.title.toLowerCase().includes(q) || c.url.toLowerCase().includes(q));
+    const totalCount = s.history_total_count ?? s.history.length;
     bodyEl.innerHTML = `
       <div class="page-head">
         <h2 class="page-title">Historial</h2>
-        ${s.history.length ? `<button class="head-link danger" id="hist-clr">${confirmClearHist ? 'Confirmar borrado' : 'Limpiar'}</button>` : ''}
+        ${totalCount ? `<button class="head-link danger" id="hist-clr">${confirmClearHist ? 'Confirmar borrado' : 'Limpiar'}</button>` : ''}
       </div>
-      <input type="text" id="hist-q" placeholder="Buscar en historial..." value="${esc(query)}" />
+      <input type="text" id="hist-q" placeholder="Buscar en todo el historial (${fmtNum(totalCount)})..." value="${esc(query)}" />
       ${closed.length ? `
         <div class="sec-lbl"><span>Pestañas cerradas recientes</span><span>${closed.length}</span></div>
         <div class="group">
@@ -1298,7 +1342,7 @@
           `).join('')}
         </div>
       ` : ''}
-      <div class="sec-lbl"><span>Sitios visitados</span><span>${filtered.length}</span></div>
+      <div class="sec-lbl"><span>Sitios visitados</span><span>${q ? filtered.length : fmtNum(totalCount)}</span></div>
       ${filtered.length ? `
         <div class="group">
           ${filtered.slice(0, 150).map(h => `
@@ -1309,9 +1353,12 @@
             </div>
           `).join('')}
         </div>
-      ` : '<div class="empty">El historial está vacío.</div>'}
+      ` : `<div class="empty">${q ? 'Sin coincidencias en el historial.' : 'El historial está vacío.'}</div>`}
     `;
-    bindSearch('hist-q');
+    bindSearch('hist-q', (val) => {
+      clearTimeout(histSearchTimer);
+      histSearchTimer = setTimeout(() => send({ cmd: 'search_history', query: val }), 70);
+    });
     bodyEl.querySelectorAll('[data-reopen]').forEach(el => el.onclick = () => send({ cmd: 'reopen_closed_url', url: el.dataset.reopen }));
     document.getElementById('hist-clr')?.addEventListener('click', () => {
       if (!confirmClearHist) { confirmClearHist = true; render(); }
@@ -1351,14 +1398,14 @@
                   <span class="tag ${stCls}">${stLabel}</span>
                   ${active ? `<button class="act" data-pdl="${esc(d.id)}" title="Pausar">${IC_PAUSE}</button><button class="act del" data-cdl="${esc(d.id)}" title="Cancelar">${IC_X}</button>` : ''}
                   ${paused ? `<button class="act" data-resdl="${esc(d.id)}" title="Reanudar">${IC_PLAY}</button><button class="act del" data-cdl="${esc(d.id)}" title="Cancelar">${IC_X}</button>` : ''}
-                  ${d.status === 'completed' ? `<button class="act" data-odl="${esc(d.path)}" data-dlid="${esc(d.id)}" data-dang="${dangerous ? '1' : '0'}" title="${dangerous ? 'Revisar y abrir ejecutable' : 'Abrir'}">${IC_EXT}</button><button class="act" data-rdl="${esc(d.path)}" title="Mostrar en carpeta">${IC_FOLDER}</button><button class="act del" data-rmdl="${esc(d.id)}" title="Quitar">${IC_X}</button>` : ''}
+                  ${d.status === 'completed' ? `<button class="act" data-odl="${esc(d.id)}" data-dang="${dangerous ? '1' : '0'}" title="${dangerous ? 'Revisar y abrir ejecutable' : 'Abrir'}">${IC_EXT}</button><button class="act" data-rdl="${esc(d.id)}" title="Mostrar en carpeta">${IC_FOLDER}</button><button class="act del" data-rmdl="${esc(d.id)}" title="Quitar">${IC_X}</button>` : ''}
                   ${(d.status === 'failed' || d.status === 'cancelled') ? `<button class="act del" data-rmdl="${esc(d.id)}" title="Quitar">${IC_X}</button>` : ''}
                 </div>
                 ${confirming ? `
                   <div class="err-box vstack" style="gap:6px;">
                     <div>Archivo ejecutable (<code>${esc(d.filename)}</code>). Ábrelo solo si confías en el sitio de origen.</div>
                     <div class="hstack">
-                      <button class="btn sm danger" data-odl-confirm="${esc(d.path)}">Confirmar y abrir</button>
+                      <button class="btn sm danger" data-odl-confirm="${esc(d.id)}">Confirmar y abrir</button>
                       <button class="btn sm" data-odl-cancel="1">Cancelar</button>
                     </div>
                   </div>
@@ -1376,19 +1423,19 @@
     bodyEl.querySelectorAll('[data-cdl]').forEach(b => b.onclick = () => send({ cmd: 'cancel_download', id: b.dataset.cdl }));
     bodyEl.querySelectorAll('[data-odl]').forEach(b => b.onclick = () => {
       if (b.dataset.dang === '1') {
-        confirmExecDlId = confirmExecDlId === b.dataset.dlid ? null : b.dataset.dlid;
+        confirmExecDlId = confirmExecDlId === b.dataset.odl ? null : b.dataset.odl;
         render();
       } else {
-        send({ cmd: 'open_download', path: b.dataset.odl });
+        send({ cmd: 'open_download', id: b.dataset.odl });
       }
     });
     bodyEl.querySelectorAll('[data-odl-confirm]').forEach(b => b.onclick = () => {
       confirmExecDlId = null;
-      send({ cmd: 'open_download', path: b.dataset.odlConfirm });
+      send({ cmd: 'open_download', id: b.dataset.odlConfirm });
       render();
     });
     bodyEl.querySelectorAll('[data-odl-cancel]').forEach(b => b.onclick = () => { confirmExecDlId = null; render(); });
-    bodyEl.querySelectorAll('[data-rdl]').forEach(b => b.onclick = () => send({ cmd: 'reveal_download', path: b.dataset.rdl }));
+    bodyEl.querySelectorAll('[data-rdl]').forEach(b => b.onclick = () => send({ cmd: 'reveal_download', id: b.dataset.rdl }));
     bodyEl.querySelectorAll('[data-rmdl]').forEach(b => b.onclick = () => {
       if (confirmExecDlId === b.dataset.rmdl) confirmExecDlId = null;
       send({ cmd: 'remove_download', id: b.dataset.rmdl });
@@ -1464,14 +1511,14 @@
     bodyEl.innerHTML = `
       <div class="page-head">
         <h2 class="page-title">Ajustes</h2>
-        <span class="tag Custom">v${esc(s.updater?.current_version || '0.8.0')}</span>
+        <span class="tag Custom">v${esc(s.updater?.current_version || '0.9.0')}</span>
       </div>
 
       <div class="sec-lbl"><span>Actualizaciones automáticas (GitHub)</span></div>
       <div class="group group-pad vstack">
         <div class="hstack" style="justify-content:space-between;">
           <div class="row-main">
-            <div class="row-title">Ferrum Browser v${esc(s.updater?.current_version || '0.8.0')}</div>
+            <div class="row-title">Ferrum Browser v${esc(s.updater?.current_version || '0.9.0')}</div>
             <div class="row-sub wrap">${esc(s.updater?.status_text || 'Verificación automática con firma SHA-256 desde GitHub Releases.')}</div>
           </div>
           ${s.updater?.available ? `<span class="tag ok">v${esc(s.updater.available.version)}</span>` : ''}
@@ -1637,7 +1684,8 @@
         <div class="g-row"><div class="row-main"><div class="row-title">Selector visual de elementos</div></div><kbd>Alt+E</kbd></div>
         <div class="g-row"><div class="row-main"><div class="row-title">Picture-in-Picture</div></div><kbd>Alt+P</kbd></div>
         <div class="g-row"><div class="row-main"><div class="row-title">Captura PNG / URL limpia</div></div><kbd>Ctrl+Shift+S / C</kbd></div>
-        <div class="g-row"><div class="row-main"><div class="row-title">Modo Lectura / OLED Oscuro</div></div><kbd>Alt+R / D</kbd></div>
+        <div class="g-row"><div class="row-main"><div class="row-title">Barra de direcciones</div></div><kbd>Ctrl+L / Alt+D</kbd></div>
+        <div class="g-row"><div class="row-main"><div class="row-title">Modo Lectura / OLED Oscuro</div></div><kbd>Alt+R / Alt+Shift+D</kbd></div>
       </div>
     `;
     document.getElementById('btn-upd-check')?.addEventListener('click', () => send({ cmd: 'check_for_updates' }));
@@ -1719,18 +1767,19 @@
     }
   }, { passive: false });
 
-  // Draggable left-edge sidebar resize handle
+  // Draggable left-edge sidebar resize handle (with Pointer Capture so fast drags never drop over content WebView)
   const resizeEdge = document.getElementById('resize-edge');
   let resizingPanel = false;
   let lastResizeX = 0;
-  resizeEdge.addEventListener('mousedown', (e) => {
+  resizeEdge.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     resizingPanel = true;
     lastResizeX = e.screenX;
     resizeEdge.classList.add('dragging');
+    try { resizeEdge.setPointerCapture(e.pointerId); } catch (_) {}
     e.preventDefault();
   });
-  window.addEventListener('mousemove', (e) => {
+  resizeEdge.addEventListener('pointermove', (e) => {
     if (!resizingPanel) return;
     const dx = e.screenX - lastResizeX;
     if (Math.abs(dx) >= 2) {
@@ -1738,10 +1787,21 @@
       send({ cmd: 'resize_panel_delta', dx });
     }
   });
-  window.addEventListener('mouseup', () => {
+  const stopPanelResize = (e) => {
     if (!resizingPanel) return;
     resizingPanel = false;
     resizeEdge.classList.remove('dragging');
+    if (e && e.pointerId !== undefined) {
+      try { resizeEdge.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+  };
+  resizeEdge.addEventListener('pointerup', stopPanelResize);
+  resizeEdge.addEventListener('pointercancel', stopPanelResize);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.defaultPrevented && !isTypingInFormField()) {
+      send({ cmd: 'close_panel' });
+    }
   });
 
   const SEARCH_INPUT_IDS = new Set(['cmd-q', 'v-q', 'bm-q', 'hist-q']);
@@ -1800,6 +1860,11 @@
     document.documentElement.style.setProperty('--accent', ACCENT_MAP[state.accent_theme] || '#e5e5ea');
     pendingRender = false;
     const prevScroll = bodyEl.scrollTop;
+    const activeSearchId = (document.activeElement && SEARCH_INPUT_IDS.has(document.activeElement.id))
+      ? document.activeElement.id
+      : null;
+    const selStart = activeSearchId ? document.activeElement.selectionStart : null;
+    const selEnd = activeSearchId ? document.activeElement.selectionEnd : null;
     document.querySelectorAll('.rbtn[data-tab]').forEach(b => {
       b.classList.toggle('active', b.dataset.tab === state.open_panel);
       if (b.dataset.tab === 'settings') {
@@ -1820,6 +1885,14 @@
       case 'settings': renderSettings(state); break;
     }
     bodyEl.scrollTop = prevScroll;
+    if (activeSearchId) {
+      const restored = document.getElementById(activeSearchId);
+      if (restored) {
+        restored.focus();
+        const pos = selStart ?? query.length;
+        try { restored.setSelectionRange(pos, selEnd ?? pos); } catch (_) {}
+      }
+    }
   }
 
   bodyEl.addEventListener('focusout', () => {

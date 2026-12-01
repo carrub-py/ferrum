@@ -122,14 +122,18 @@ impl ProfileStore {
 
     fn save(&self) {
         let path = self.root_dir.join(PROFILES_FILE);
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let payload = ProfileRegistryFile {
             profiles: self.profiles.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload)
             && fs::write(&tmp, &json).is_ok()
         {
-            let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &json));
+            let _ = fs::rename(&tmp, &path).or_else(|_| {
+                let r = fs::write(&path, &json);
+                let _ = fs::remove_file(&tmp);
+                r
+            });
         }
     }
 
@@ -203,14 +207,19 @@ impl ProfileStore {
         if norm == sanitize_profile_id(active_profile_id) {
             return Err("Cierra este perfil y elimínalo desde otro perfil.".into());
         }
+        let target_dir = profile_data_dir_in(&self.root_dir, &norm);
+        if crate::single_instance::is_profile_locked(&target_dir) {
+            return Err(
+                "Ese perfil está abierto en otra ventana. Ciérralo antes de eliminarlo.".into(),
+            );
+        }
         let Some(pos) = self.profiles.iter().position(|p| p.id == norm) else {
             return Err("Perfil no encontrado.".into());
         };
         let removed = self.profiles.remove(pos);
         self.save();
-        let dir = profile_data_dir_in(&self.root_dir, &removed.id);
-        if dir != self.root_dir && dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
+        if target_dir != self.root_dir && target_dir.exists() {
+            let _ = fs::remove_dir_all(&target_dir);
         }
         Ok(removed.name)
     }

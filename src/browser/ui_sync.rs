@@ -93,6 +93,20 @@ impl BrowserApp {
             .unwrap_or((true, false, 0, true));
         let is_punycode = is_suspicious_punycode_host(&host);
         let is_twitch = is_twitch_host(&host);
+        let perms = &self.storage.settings.permissions;
+        let mut effective_permissions = HashMap::with_capacity(6);
+        for kind in [
+            "notifications",
+            "geolocation",
+            "camera",
+            "microphone",
+            "sensors",
+            "clipboard",
+        ] {
+            effective_permissions.insert(kind.to_string(), perms.resolve(Some(&host), kind));
+        }
+        let site_overrides = perms.site_overrides_for_host(&host);
+
         Some(SiteInfoSnapshot {
             host,
             is_https: tab.url.starts_with("https://"),
@@ -106,11 +120,13 @@ impl BrowserApp {
             zoom_percent: (tab.zoom_factor * 100.0).round() as u32,
             reader_active: tab.reader_active,
             force_dark_active: tab.force_dark_active,
-            permissions: self.storage.settings.permissions.clone(),
+            permissions: perms.clone(),
+            effective_permissions,
+            site_overrides,
         })
     }
 
-    pub(super) fn handle_omnibox_key(&mut self, key: &str) {
+    pub(super) fn handle_omnibox_key(&mut self, key: &str, alt_key: bool) {
         match key {
             "ArrowDown" => {
                 if self.overlay_mode == OverlayMode::Suggestions
@@ -134,7 +150,7 @@ impl BrowserApp {
                 if self.overlay_mode == OverlayMode::Suggestions
                     && !self.overlay_suggestions.is_empty()
                 {
-                    self.execute_suggestion(self.overlay_selected);
+                    self.execute_suggestion(self.overlay_selected, alt_key);
                 } else if !self.overlay_query.trim().is_empty() {
                     let q = self.overlay_query.clone();
                     self.close_overlay();
@@ -145,14 +161,19 @@ impl BrowserApp {
                         self.storage.settings.https_only,
                         self.storage.settings.strip_tracking_params,
                     );
-                    self.navigate_active_tab(&target);
+                    if alt_key {
+                        let is_priv = self.active_tab().map(|t| t.is_private).unwrap_or(false);
+                        let _ = self.create_tab(&target, true, is_priv);
+                    } else {
+                        self.navigate_active_tab(&target);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    pub(super) fn execute_suggestion(&mut self, index: usize) {
+    pub(super) fn execute_suggestion(&mut self, index: usize, new_tab: bool) {
         let Some(item) = self.overlay_suggestions.get(index).cloned() else {
             self.close_overlay();
             return;
@@ -170,18 +191,23 @@ impl BrowserApp {
             self.switch_tab(tab_id);
             return;
         }
-        if item.kind == SuggestionKind::Bang {
-            self.navigate_active_tab(&item.value);
-            return;
+        let target = if item.kind == SuggestionKind::Bang {
+            item.value
+        } else {
+            resolve_omnibox_input_with_custom(
+                &item.value,
+                self.storage.settings.search_engine,
+                &self.storage.settings.custom_search_engines,
+                self.storage.settings.https_only,
+                self.storage.settings.strip_tracking_params,
+            )
+        };
+        if new_tab {
+            let is_priv = self.active_tab().map(|t| t.is_private).unwrap_or(false);
+            let _ = self.create_tab(&target, true, is_priv);
+        } else {
+            self.navigate_active_tab(&target);
         }
-        let target = resolve_omnibox_input_with_custom(
-            &item.value,
-            self.storage.settings.search_engine,
-            &self.storage.settings.custom_search_engines,
-            self.storage.settings.https_only,
-            self.storage.settings.strip_tracking_params,
-        );
-        self.navigate_active_tab(&target);
     }
 
     pub(super) fn close_overlay(&mut self) {
@@ -190,15 +216,18 @@ impl BrowserApp {
             self.overlay_mode = OverlayMode::Suggestions;
             self.overlay_suggestions.clear();
             self.overlay_selected = 0;
-            webview_hooks::hide_webview_smooth(&self.overlay_webview);
-            #[cfg(target_os = "windows")]
-            let _ = self
-                .overlay_webview
-                .set_memory_usage_level(MemoryUsageLevel::Low);
+            if let Some(ov) = &self.overlay_webview {
+                webview_hooks::hide_webview_smooth(ov);
+                #[cfg(target_os = "windows")]
+                let _ = ov.set_memory_usage_level(MemoryUsageLevel::Low);
+            }
         }
     }
 
     pub(super) fn position_and_push_overlay(&self) {
+        let Some(ov) = &self.overlay_webview else {
+            return;
+        };
         let (win_w, win_h) = logical_window_size(&self.window);
         let toolbar_h = match self.storage.settings.layout_mode {
             LayoutMode::Minimal => TOOLBAR_HEIGHT_MINIMAL,
@@ -218,7 +247,7 @@ impl BrowserApp {
                 (x, w, h)
             }
             OverlayMode::SiteInfo => {
-                let w = 316u32.min(win_w.saturating_sub(16));
+                let w = 324u32.min(win_w.saturating_sub(16));
                 let x =
                     (self.overlay_rect.0.round().max(8.0) as u32).min(win_w.saturating_sub(w + 8));
                 let extra_h = self
@@ -227,13 +256,13 @@ impl BrowserApp {
                         (if si.is_punycode { 52 } else { 0 }) + (if si.is_twitch { 48 } else { 0 })
                     })
                     .unwrap_or(0);
-                let h = (376u32 + extra_h).min(win_h.saturating_sub(top_y + 16));
+                let h = (412u32 + extra_h).min(win_h.saturating_sub(top_y + 16));
                 (x, w, h)
             }
         };
 
         webview_hooks::set_webview_bounds_sync(
-            &self.overlay_webview,
+            ov,
             Rect {
                 position: LogicalPosition::new(x, top_y).into(),
                 size: LogicalSize::new(w, h).into(),
@@ -241,15 +270,19 @@ impl BrowserApp {
             self.window.scale_factor(),
         );
         #[cfg(target_os = "windows")]
-        let _ = self
-            .overlay_webview
-            .set_memory_usage_level(MemoryUsageLevel::Normal);
-        webview_hooks::bring_webview_to_top(&self.overlay_webview);
-        webview_hooks::show_webview_smooth(&self.overlay_webview);
+        let _ = ov.set_memory_usage_level(MemoryUsageLevel::Normal);
+        webview_hooks::bring_webview_to_top(ov);
+        webview_hooks::show_webview_smooth(ov);
+        if self.overlay_mode == OverlayMode::SiteInfo {
+            let _ = ov.focus();
+        }
         self.push_overlay_state();
     }
 
     pub(super) fn push_overlay_state(&self) {
+        let Some(ov) = &self.overlay_webview else {
+            return;
+        };
         let payload = match self.overlay_mode {
             OverlayMode::Suggestions => OverlayState {
                 mode: "suggestions".into(),
@@ -267,7 +300,7 @@ impl BrowserApp {
         if let Ok(json) = serde_json::to_string(&payload) {
             let js =
                 format!("window.__ferrumUpdateOverlay && window.__ferrumUpdateOverlay({json});");
-            let _ = self.overlay_webview.evaluate_script(&js);
+            let _ = ov.evaluate_script(&js);
         }
     }
 
@@ -449,6 +482,159 @@ impl BrowserApp {
                 }
             })
             .collect()
+    }
+
+    pub(super) fn build_chrome_state(&self, toast: Option<String>) -> ChromeState {
+        let active_host = self.active_tab().and_then(|t| extract_host(&t.url));
+        let (shield, tab_counts): (ChromeShieldSummary, Vec<u64>) = match self.adblock.read() {
+            Ok(engine) => {
+                let counts: Vec<u64> = self
+                    .tabs
+                    .iter()
+                    .map(|t| engine.tab_blocked_count(t.id))
+                    .collect();
+                let site_allowlisted = active_host
+                    .as_deref()
+                    .map(|h| engine.is_site_allowlisted(h))
+                    .unwrap_or(false);
+                (
+                    ChromeShieldSummary {
+                        enabled: engine.is_enabled(),
+                        site_allowlisted,
+                        tab_blocked: engine.tab_blocked_count(self.active_tab_id),
+                    },
+                    counts,
+                )
+            }
+            Err(_) => (
+                ChromeShieldSummary {
+                    enabled: true,
+                    site_allowlisted: false,
+                    tab_blocked: 0,
+                },
+                vec![0; self.tabs.len()],
+            ),
+        };
+
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let internal = is_internal_url(&tab.url);
+                let host = extract_host(&tab.url);
+                let is_punycode = host
+                    .as_deref()
+                    .map(is_suspicious_punycode_host)
+                    .unwrap_or(false);
+                TabSummary {
+                    id: tab.id,
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                    display_url: if internal {
+                        INTERNAL_NEWTAB_DISPLAY.to_string()
+                    } else {
+                        tab.url.clone()
+                    },
+                    host,
+                    favicon_url: if internal {
+                        None
+                    } else {
+                        tab.favicon_url.clone()
+                    },
+                    workspace_id: tab.workspace_id.clone(),
+                    group_id: tab.group_id.clone(),
+                    pinned: tab.pinned,
+                    is_private: tab.is_private,
+                    is_hibernated: tab.webview.is_none(),
+                    loading: tab.loading,
+                    can_go_back: tab.can_go_back,
+                    can_go_forward: tab.can_go_forward,
+                    is_playing_audio: tab.is_playing_audio,
+                    is_muted: tab.is_muted,
+                    zoom_percent: (tab.zoom_factor * 100.0).round() as u32,
+                    reader_active: tab.reader_active,
+                    force_dark_active: tab.force_dark_active,
+                    blocked_count: tab_counts[i],
+                    is_bookmarked: !internal
+                        && tab.id == self.active_tab_id
+                        && self.storage.is_bookmarked(&tab.url),
+                    is_internal: internal,
+                    is_punycode,
+                }
+            })
+            .collect();
+
+        let active_downloads_count = self
+            .storage
+            .downloads
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    DownloadStatus::InProgress | DownloadStatus::Paused
+                )
+            })
+            .count();
+
+        let active_url_secure = self
+            .active_tab()
+            .map(|t| is_secure_autofill_url(&t.url))
+            .unwrap_or(false);
+        let has_match_for_active = active_url_secure
+            && active_host
+                .as_deref()
+                .map(|h| self.vault.has_credentials_for_host(h))
+                .unwrap_or(false);
+
+        let active_prof = self.profile_store.get(&self.profile_id);
+        let active_profile_name = active_prof
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Personal".to_string());
+        let active_profile_accent = active_prof
+            .map(|p| p.accent.clone())
+            .unwrap_or_else(|| "#e5e5ea".to_string());
+
+        ChromeState {
+            is_pwa_mode: self.is_pwa_mode,
+            pwa_title: self.pwa_title.clone(),
+            active_profile_id: self.profile_id.clone(),
+            active_profile_name,
+            active_profile_accent,
+            has_multiple_profiles: self.profile_store.profiles.len() > 1,
+            tabs,
+            active_tab_id: self.active_tab_id,
+            split_tab_id: self.split_tab_id,
+            context_tab_id: self.context_tab_id,
+            audio_hub_open: self.audio_hub_open,
+            active_workspace_id: self.active_workspace_id.clone(),
+            workspaces: self.storage.settings.workspaces.clone(),
+            tab_groups: self.tab_groups.clone(),
+            accent_theme: self.storage.settings.accent_theme.clone(),
+            layout_mode: self.storage.settings.layout_mode,
+            vertical_collapsed: self
+                .effective_vertical_collapsed(logical_window_size(&self.window).0),
+            show_bookmarks_bar: self.storage.settings.show_bookmarks_bar,
+            bookmarks: if self.storage.settings.show_bookmarks_bar && !self.is_pwa_mode {
+                self.storage.bookmarks.clone()
+            } else {
+                Vec::new()
+            },
+            is_maximized: self.window.is_maximized(),
+            open_panel: self.open_panel,
+            find: self.find.clone(),
+            active_downloads_count,
+            shield,
+            vault: ChromeVaultSummary {
+                unlocked: self.vault.is_unlocked(),
+                has_match_for_active,
+                pending_login: self.pending_login.as_ref().map(|p| PendingLoginPrompt {
+                    host: p.host.clone(),
+                    username: p.username.clone(),
+                }),
+            },
+            toast,
+        }
     }
 
     pub(super) fn build_ui_state(&self, toast: Option<String>) -> UiState {
@@ -690,13 +876,25 @@ impl BrowserApp {
             search_engine: self.storage.settings.search_engine,
             bookmarks: self.storage.bookmarks.clone(),
             detected_browsers: self.detected_browsers.clone(),
-            history: self.storage.history.iter().take(200).cloned().collect(),
+            history: self.storage.search_history(&self.history_search_query, 200),
+            history_total_count: self.storage.history.len(),
+            history_search_query: self.history_search_query.clone(),
             closed_tabs,
             downloads: self.storage.downloads.iter().take(60).cloned().collect(),
             active_downloads_count,
             notes: self.storage.notes.clone(),
             extensions: self.extensions.clone(),
-            userscripts: self.userscripts.scripts.clone(),
+            userscripts: self
+                .userscripts
+                .scripts
+                .iter()
+                .map(|u| UserScriptSummary {
+                    id: u.id.clone(),
+                    name: u.name.clone(),
+                    match_pattern: u.match_pattern.clone(),
+                    enabled: u.enabled,
+                })
+                .collect(),
             shield,
             vault,
             updater: UpdateSnapshot {

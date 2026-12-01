@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::adblock::{BlockedEvent, PrivacyAnalyticsSnapshot};
 use crate::autocomplete::OmniboxSuggestion;
-use crate::extensions::{ChromiumExtensionInfo, UserScript};
+use crate::extensions::ChromiumExtensionInfo;
 use crate::importer::DetectedBrowser;
 use crate::navigation::SearchEngine;
 use crate::os_integration::MemoryStats;
@@ -150,6 +151,8 @@ pub struct SiteInfoSnapshot {
     pub reader_active: bool,
     pub force_dark_active: bool,
     pub permissions: PermissionSettings,
+    pub effective_permissions: HashMap<String, PermissionMode>,
+    pub site_overrides: HashMap<String, PermissionMode>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +193,60 @@ pub struct UpdateSnapshot {
     pub installing: bool,
     pub available: Option<UpdateInfo>,
     pub status_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UserScriptSummary {
+    pub id: String,
+    pub name: String,
+    pub match_pattern: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChromeShieldSummary {
+    pub enabled: bool,
+    pub site_allowlisted: bool,
+    pub tab_blocked: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChromeVaultSummary {
+    pub unlocked: bool,
+    pub has_match_for_active: bool,
+    pub pending_login: Option<PendingLoginPrompt>,
+}
+
+/// Lightweight (~2–4 KB) state pushed to `chrome_webview`, `pwa_chrome`, and `vertical_webview`
+/// so frequent tab/audio/shield updates never serialize history, analytics, notes, or userscripts.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChromeState {
+    pub is_pwa_mode: bool,
+    pub pwa_title: Option<String>,
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub active_profile_accent: String,
+    pub has_multiple_profiles: bool,
+    pub tabs: Vec<TabSummary>,
+    pub active_tab_id: u64,
+    pub split_tab_id: Option<u64>,
+    pub context_tab_id: Option<u64>,
+    pub audio_hub_open: bool,
+    pub active_workspace_id: String,
+    pub workspaces: Vec<Workspace>,
+    pub tab_groups: Vec<TabGroup>,
+    pub accent_theme: String,
+    pub layout_mode: LayoutMode,
+    pub vertical_collapsed: bool,
+    pub show_bookmarks_bar: bool,
+    pub bookmarks: Vec<Bookmark>,
+    pub is_maximized: bool,
+    pub open_panel: Option<PanelTab>,
+    pub find: FindSnapshot,
+    pub active_downloads_count: usize,
+    pub shield: ChromeShieldSummary,
+    pub vault: ChromeVaultSummary,
+    pub toast: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,12 +291,14 @@ pub struct UiState {
     pub bookmarks: Vec<Bookmark>,
     pub detected_browsers: Vec<DetectedBrowser>,
     pub history: Vec<HistoryEntry>,
+    pub history_total_count: usize,
+    pub history_search_query: String,
     pub closed_tabs: Vec<ClosedTabInfo>,
     pub downloads: Vec<DownloadItem>,
     pub active_downloads_count: usize,
     pub notes: Vec<NoteItem>,
     pub extensions: Vec<ChromiumExtensionInfo>,
-    pub userscripts: Vec<UserScript>,
+    pub userscripts: Vec<UserScriptSummary>,
     pub shield: ShieldSnapshot,
     pub vault: VaultSnapshot,
     pub updater: UpdateSnapshot,
@@ -288,6 +347,8 @@ pub enum IpcCommand {
     },
     OmniboxKey {
         key: String,
+        #[serde(default)]
+        alt_key: bool,
     },
     OmniboxClose,
     SelectSuggestion {
@@ -331,6 +392,7 @@ pub enum IpcCommand {
         keyword: String,
     },
     CompleteOnboarding,
+    DismissCrashBanner,
     SaveGistSyncConfig {
         token: String,
         gist_id: String,
@@ -508,6 +570,9 @@ pub enum IpcCommand {
     RemoveHistory {
         id: String,
     },
+    SearchHistory {
+        query: String,
+    },
     ClearHistory,
     PauseDownload {
         id: String,
@@ -519,10 +584,10 @@ pub enum IpcCommand {
         id: String,
     },
     OpenDownload {
-        path: String,
+        id: String,
     },
     RevealDownload {
-        path: String,
+        id: String,
     },
     RemoveDownload {
         id: String,
@@ -570,6 +635,12 @@ pub enum IpcCommand {
     SetPermission {
         kind: String,
         mode: PermissionMode,
+    },
+    SetSitePermission {
+        host: String,
+        kind: String,
+        #[serde(default)]
+        mode: Option<PermissionMode>,
     },
     ToggleSiteAllowlist {
         host: String,

@@ -7,8 +7,7 @@ mod ui_sync;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -48,29 +47,31 @@ use crate::navigation::{
 use crate::os_integration::{
     MemoryStats, backups_dir, create_profile_desktop_shortcut, create_pwa_desktop_shortcut,
     create_windows_shortcuts, is_registered_in_windows, register_as_windows_browser,
-    sample_browser_memory, spawn_new_browser_window, spawn_profile_window, spawn_pwa_window,
+    reveal_file_in_explorer, sample_browser_memory, spawn_new_browser_window, spawn_profile_window,
+    spawn_pwa_window,
 };
 use crate::profiles::{DEFAULT_PROFILE_ID, ProfileStore, shared_filters_dir};
 use crate::single_instance::try_forward_to_running_instance_for;
 use crate::storage::{
     BrowserStorage, DownloadStatus, LayoutMode, PermissionMode, PermissionSettings, SavedTab,
-    SessionData, TabGroup, generate_id, unix_now,
+    SessionData, TabGroup, generate_id, sanitize_hex_color, unix_now,
 };
 use crate::sync::{
     SyncPullResult, SyncPushResult, protect_token_dpapi, pull_encrypted_gist, push_encrypted_gist,
     unprotect_token_dpapi,
 };
 use crate::ui::{
-    CHROME_HTML, ClosedTabInfo, DIVIDER_HTML, FindSnapshot, IpcCommand, NEWTAB_HTML, NewTabData,
-    OVERLAY_HTML, OverlayState, PANEL_HTML, PWA_CHROME_HTML, PanelTab, PendingLoginPrompt,
-    ShieldSnapshot, SiteCookieInfo, SiteInfoSnapshot, SyncSnapshot, TabSummary, UiState,
-    UpdateSnapshot, VERTICAL_HTML, VaultEntrySummary, VaultSnapshot,
+    CHROME_HTML, ChromeShieldSummary, ChromeState, ChromeVaultSummary, ClosedTabInfo, DIVIDER_HTML,
+    FindSnapshot, IpcCommand, NEWTAB_HTML, NewTabData, OVERLAY_HTML, OverlayState, PANEL_HTML,
+    PWA_CHROME_HTML, PanelTab, PendingLoginPrompt, ShieldSnapshot, SiteCookieInfo,
+    SiteInfoSnapshot, SyncSnapshot, TabSummary, UiState, UpdateSnapshot, UserScriptSummary,
+    VERTICAL_HTML, VaultEntrySummary, VaultSnapshot,
 };
 use crate::updater::{
     CURRENT_VERSION, RELEASES_PAGE_URL, UpdateCheckResult, UpdateInfo, check_for_updates,
     download_verify_and_install,
 };
-use crate::vault::{PasswordVault, generate_secure_password};
+use crate::vault::{PasswordVault, generate_secure_password, hosts_share_credential_scope};
 use crate::webview_hooks::{self, DownloadOpsMap};
 
 const TOOLBAR_HEIGHT_MINIMAL: u32 = 42;
@@ -95,6 +96,7 @@ pub enum AppLaunchMode {
     Normal {
         profile_id: String,
         restore_session: bool,
+        is_secondary_window: bool,
         cli_urls: Vec<String>,
         smoke_test: bool,
         ephemeral_test: bool,
@@ -137,8 +139,11 @@ pub enum ShortcutAction {
     StartElementPicker,
     OpenCommands,
     OpenFind,
+    FindNext,
+    FindPrev,
     ToggleDownloads,
     Reload,
+    HardReload,
     ToggleHistory,
     ToggleBookmark,
     ToggleBookmarksBar,
@@ -190,6 +195,10 @@ pub enum BrowserEvent {
         tab_id: u64,
         favicon: Option<String>,
     },
+    TabSuspendResult {
+        tab_id: u64,
+        suspended: bool,
+    },
     RequestBlocked {
         tab_id: u64,
     },
@@ -212,11 +221,11 @@ pub enum BrowserEvent {
     PipResult(String),
     AutofillResult(usize),
     ElementPicked {
-        host: String,
+        tab_id: u64,
         selector: String,
     },
     LoginDetected {
-        host: String,
+        tab_id: u64,
         username: String,
         password: String,
     },
@@ -231,6 +240,7 @@ pub enum BrowserEvent {
         path: String,
     },
     DownloadStarted {
+        tab_id: u64,
         id: String,
         url: String,
         path: PathBuf,
@@ -249,7 +259,10 @@ pub enum BrowserEvent {
     FilterListsUpdated(Result<(adblock::Engine, usize, usize), String>),
     ScreenshotSaved(PathBuf),
     Toast(String),
-    HtmlFullscreenChanged(bool),
+    HtmlFullscreenChanged {
+        tab_id: u64,
+        fullscreen: bool,
+    },
     OpenNewTabUrl(String),
     Shortcut(ShortcutAction),
     WarmSpareTab(u64),
@@ -287,6 +300,8 @@ struct SpareTab {
     webview: WebView,
     tab_id_cell: Arc<AtomicU64>,
     host_cell: Arc<RwLock<Option<String>>>,
+    workspace_id: String,
+    isolated: bool,
 }
 
 struct Tab {
@@ -320,18 +335,17 @@ pub struct BrowserApp {
     #[cfg(target_os = "windows")]
     shared_env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
     is_pwa_mode: bool,
+    is_secondary_window: bool,
     pwa_title: Option<String>,
     profile_id: String,
     profile_store: ProfileStore,
     smoke_test: bool,
     ephemeral_test: bool,
-    bridge_nonce: Arc<String>,
-    page_init_script: String,
     chrome_webview: WebView,
     vertical_webview: Option<WebView>,
-    overlay_webview: WebView,
+    overlay_webview: Option<WebView>,
     divider_webview: Option<WebView>,
-    panel_webview: WebView,
+    panel_webview: Option<WebView>,
     tabs: Vec<Tab>,
     tab_groups: Vec<TabGroup>,
     spare_tab: Option<SpareTab>,
@@ -351,6 +365,7 @@ pub struct BrowserApp {
     picked_backup_path: Option<String>,
     find: FindSnapshot,
     is_fullscreen: bool,
+    fullscreen_tab_id: Option<u64>,
     storage: BrowserStorage,
     adblock: Arc<RwLock<AdBlockEngine>>,
     updating_lists: bool,
@@ -378,6 +393,7 @@ pub struct BrowserApp {
     memory_stats: MemoryStats,
     site_cookies_host: Option<String>,
     site_cookies: Vec<SiteCookieInfo>,
+    history_search_query: String,
     sync_busy: bool,
     sync_status: Option<String>,
     sync_dirty_since: Option<Instant>,
@@ -387,6 +403,7 @@ pub struct BrowserApp {
     live_query_seq: u64,
     pending_toast: Option<String>,
     ui_dirty: bool,
+    last_blocked_ui_flush: Option<Instant>,
     session_dirty: bool,
     last_persisted_blocked: u64,
 }
@@ -397,23 +414,26 @@ impl BrowserApp {
         proxy: EventLoopProxy<BrowserEvent>,
         launch_mode: AppLaunchMode,
     ) -> wry::Result<Self> {
-        let (profile_id, is_pwa_mode, pwa_title, smoke_test, ephemeral_test) = match &launch_mode {
-            AppLaunchMode::Pwa {
-                profile_id, title, ..
-            } => (profile_id.clone(), true, title.clone(), false, false),
-            AppLaunchMode::Normal {
-                profile_id,
-                smoke_test,
-                ephemeral_test,
-                ..
-            } => (
-                profile_id.clone(),
-                false,
-                None,
-                *smoke_test,
-                *ephemeral_test,
-            ),
-        };
+        let (profile_id, is_pwa_mode, is_secondary_window, pwa_title, smoke_test, ephemeral_test) =
+            match &launch_mode {
+                AppLaunchMode::Pwa {
+                    profile_id, title, ..
+                } => (profile_id.clone(), true, true, title.clone(), false, false),
+                AppLaunchMode::Normal {
+                    profile_id,
+                    is_secondary_window,
+                    smoke_test,
+                    ephemeral_test,
+                    ..
+                } => (
+                    profile_id.clone(),
+                    false,
+                    *is_secondary_window,
+                    None,
+                    *smoke_test,
+                    *ephemeral_test,
+                ),
+            };
 
         let mut profile_store = ProfileStore::load();
         profile_store.ensure_registered(&profile_id);
@@ -425,9 +445,6 @@ impl BrowserApp {
         let data_dir = storage.data_dir();
         let mut web_context = WebContext::new(Some(profile_dir));
 
-        let bridge_nonce = Arc::new(generate_bridge_nonce());
-        let page_init_script = build_page_init_script(&bridge_nonce);
-
         let active_workspace_id = storage
             .settings
             .workspaces
@@ -437,7 +454,7 @@ impl BrowserApp {
 
         let adblock_engine = AdBlockEngine::new(&storage.settings, &filters_dir);
         let recovered_from_crash = if !is_pwa_mode && !ephemeral_test {
-            crash::mark_session_running(&data_dir)
+            crash::mark_session_running(&data_dir, is_secondary_window)
         } else {
             false
         };
@@ -560,42 +577,52 @@ impl BrowserApp {
                 None
             };
 
-        // 3. Floating Omnibox & Site Shield Overlay WebView (warm on shared renderer, Low RAM when hidden)
-        let overlay_webview = build_internal_ui_webview(
-            &window,
+        // 3. Floating Omnibox & Site Shield Overlay WebView (skipped in PWA mode)
+        let overlay_webview = if !is_pwa_mode {
+            let ov = build_internal_ui_webview(
+                &window,
+                #[cfg(target_os = "windows")]
+                &shared_env,
+                proxy.clone(),
+                "ferrum://localhost/overlay",
+                OVERLAY_HTML,
+                Rect {
+                    position: LogicalPosition::new(280, 40).into(),
+                    size: LogicalSize::new(500, 120).into(),
+                },
+                (13, 13, 17, 255),
+            )?;
             #[cfg(target_os = "windows")]
-            &shared_env,
-            proxy.clone(),
-            "ferrum://localhost/overlay",
-            OVERLAY_HTML,
-            Rect {
-                position: LogicalPosition::new(280, 40).into(),
-                size: LogicalSize::new(500, 120).into(),
-            },
-            (13, 13, 17, 255),
-        )?;
-        #[cfg(target_os = "windows")]
-        let _ = overlay_webview.set_memory_usage_level(MemoryUsageLevel::Low);
+            let _ = ov.set_memory_usage_level(MemoryUsageLevel::Low);
+            Some(ov)
+        } else {
+            None
+        };
 
         // 4. Draggable Split View Divider — created LAZILY only while Split View is active!
         let divider_webview: Option<WebView> = None;
 
-        // 5. Right Sidebar Panel WebView (warm on shared renderer, Low RAM when hidden)
-        let panel_webview = build_internal_ui_webview(
-            &window,
+        // 5. Right Sidebar Panel WebView (skipped in PWA mode)
+        let panel_webview = if !is_pwa_mode {
+            let pw = build_internal_ui_webview(
+                &window,
+                #[cfg(target_os = "windows")]
+                &shared_env,
+                proxy.clone(),
+                "ferrum://localhost/panel",
+                PANEL_HTML,
+                Rect {
+                    position: LogicalPosition::new(win_w.saturating_sub(PANEL_WIDTH), top_h).into(),
+                    size: LogicalSize::new(PANEL_WIDTH, win_h.saturating_sub(top_h)).into(),
+                },
+                (7, 7, 9, 255),
+            )?;
             #[cfg(target_os = "windows")]
-            &shared_env,
-            proxy.clone(),
-            "ferrum://localhost/panel",
-            PANEL_HTML,
-            Rect {
-                position: LogicalPosition::new(win_w.saturating_sub(PANEL_WIDTH), top_h).into(),
-                size: LogicalSize::new(PANEL_WIDTH, win_h.saturating_sub(top_h)).into(),
-            },
-            (7, 7, 9, 255),
-        )?;
-        #[cfg(target_os = "windows")]
-        let _ = panel_webview.set_memory_usage_level(MemoryUsageLevel::Low);
+            let _ = pw.set_memory_usage_level(MemoryUsageLevel::Low);
+            Some(pw)
+        } else {
+            None
+        };
 
         let spare_timer_tx = if !is_pwa_mode && !smoke_test {
             let (tx, rx) = std::sync::mpsc::channel::<(u64, Duration)>();
@@ -653,13 +680,12 @@ impl BrowserApp {
             #[cfg(target_os = "windows")]
             shared_env,
             is_pwa_mode,
+            is_secondary_window,
             pwa_title,
             profile_id,
             profile_store,
             smoke_test,
             ephemeral_test,
-            bridge_nonce,
-            page_init_script,
             chrome_webview,
             vertical_webview,
             overlay_webview,
@@ -690,6 +716,7 @@ impl BrowserApp {
                 total: 0,
             },
             is_fullscreen: false,
+            fullscreen_tab_id: None,
             storage,
             adblock,
             updating_lists: false,
@@ -717,6 +744,7 @@ impl BrowserApp {
             memory_stats: MemoryStats::default(),
             site_cookies_host: None,
             site_cookies: Vec::new(),
+            history_search_query: String::new(),
             sync_busy: false,
             sync_status: None,
             sync_dirty_since: None,
@@ -726,6 +754,7 @@ impl BrowserApp {
             live_query_seq: 0,
             pending_toast: None,
             ui_dirty: true,
+            last_blocked_ui_flush: None,
             session_dirty: false,
             last_persisted_blocked,
         };
@@ -751,7 +780,7 @@ impl BrowserApp {
                     {
                         app.active_workspace_id = session.active_workspace_id;
                     }
-                    let restored_list: Vec<&SavedTab> = session.tabs.iter().take(20).collect();
+                    let restored_list: Vec<&SavedTab> = session.tabs.iter().take(200).collect();
                     let active_idx = session
                         .active_index
                         .min(restored_list.len().saturating_sub(1));
@@ -872,13 +901,28 @@ impl BrowserApp {
         }
     }
 
-    pub fn handle_window_moved(&self) {
+    pub fn handle_window_moved(&mut self) {
+        self.close_overlay();
         webview_hooks::notify_parent_moved(&self.chrome_webview);
         if let Some(vw) = &self.vertical_webview {
             webview_hooks::notify_parent_moved(vw);
         }
-        webview_hooks::notify_parent_moved(&self.panel_webview);
+        if let Some(div) = &self.divider_webview {
+            webview_hooks::notify_parent_moved(div);
+        }
+        if let Some(pw) = &self.panel_webview {
+            webview_hooks::notify_parent_moved(pw);
+        }
         if let Some(wv) = self.active_webview() {
+            webview_hooks::notify_parent_moved(wv);
+        }
+        if let Some(sec_id) = self.split_tab_id
+            && let Some(wv) = self
+                .tabs
+                .iter()
+                .find(|t| t.id == sec_id)
+                .and_then(|t| t.webview.as_ref())
+        {
             webview_hooks::notify_parent_moved(wv);
         }
     }
@@ -889,6 +933,14 @@ impl BrowserApp {
 
     pub fn active_tab_id(&self) -> u64 {
         self.active_tab_id
+    }
+
+    pub(super) fn is_workspace_isolated(&self, workspace_id: &str) -> bool {
+        self.storage
+            .settings
+            .workspaces
+            .iter()
+            .any(|w| w.id == workspace_id && w.isolated_container)
     }
 
     pub fn flush_ui_if_dirty(&mut self) {
@@ -921,22 +973,35 @@ impl BrowserApp {
             None
         };
 
-        let state = self.build_ui_state(chrome_toast);
-        if let Ok(json) = serde_json::to_string(&state) {
-            let js = format!("window.__ferrumUpdateState && window.__ferrumUpdateState({json});");
-            let _ = self.chrome_webview.evaluate_script(&js);
+        // 1. Lightweight ChromeState (~2-4 KB) for top toolbar & vertical tab sidebar
+        let chrome_state = self.build_chrome_state(chrome_toast);
+        if let Ok(c_json) = serde_json::to_string(&chrome_state) {
+            let c_js =
+                format!("window.__ferrumUpdateState && window.__ferrumUpdateState({c_json});");
+            let _ = self.chrome_webview.evaluate_script(&c_js);
             if !self.is_pwa_mode
                 && self.storage.settings.layout_mode == LayoutMode::Vertical
                 && let Some(vw) = &self.vertical_webview
             {
-                let _ = vw.evaluate_script(&js);
+                let _ = vw.evaluate_script(&c_js);
             }
-            if !self.is_pwa_mode && self.open_panel.is_some() {
-                let _ = self.panel_webview.evaluate_script(&js);
+        }
+
+        // 2. Full Panel UiState ONLY serialized when the right sidebar is actually open!
+        if !self.is_pwa_mode
+            && self.open_panel.is_some()
+            && let Some(pw) = &self.panel_webview
+        {
+            let full_state = self.build_ui_state(None);
+            if let Ok(p_json) = serde_json::to_string(&full_state) {
+                let p_js =
+                    format!("window.__ferrumUpdateState && window.__ferrumUpdateState({p_json});");
+                let _ = pw.evaluate_script(&p_js);
             }
-            if self.overlay_visible && self.overlay_mode == OverlayMode::SiteInfo {
-                self.push_overlay_state();
-            }
+        }
+
+        if self.overlay_visible && self.overlay_mode == OverlayMode::SiteInfo {
+            self.push_overlay_state();
         }
     }
 
@@ -961,6 +1026,8 @@ impl BrowserApp {
             return;
         }
         self.refresh_newtab_snapshot(false);
+        let ws_id = self.active_workspace_id.clone();
+        let isolated = self.is_workspace_isolated(&ws_id);
         let tab_id_cell = Arc::new(AtomicU64::new(0));
         let host_cell = Arc::new(RwLock::new(None));
         let bounds = self.primary_content_bounds();
@@ -968,7 +1035,7 @@ impl BrowserApp {
             tab_id_cell.clone(),
             INTERNAL_NEWTAB_URL,
             false,
-            "ws_general",
+            &ws_id,
             host_cell.clone(),
             bounds,
         ) {
@@ -978,6 +1045,8 @@ impl BrowserApp {
                 webview,
                 tab_id_cell,
                 host_cell,
+                workspace_id: ws_id,
+                isolated,
             });
         }
     }
@@ -985,6 +1054,9 @@ impl BrowserApp {
     fn run_periodic_maintenance(&mut self) {
         self.suspend_idle_background_tabs();
         self.check_auto_hibernation();
+        if self.last_blocked_ui_flush.take().is_some() {
+            self.ui_dirty = true;
+        }
         if self.open_panel == Some(PanelTab::Tasks) {
             self.refresh_memory_stats_async();
         }
@@ -1018,7 +1090,7 @@ impl BrowserApp {
             return;
         }
         let cutoff = Duration::from_secs(60);
-        for tab in &mut self.tabs {
+        for tab in &self.tabs {
             if !tab.is_visible
                 && !tab.is_suspended
                 && tab.id != self.active_tab_id
@@ -1028,8 +1100,7 @@ impl BrowserApp {
                 && tab.last_active.elapsed() >= cutoff
                 && let Some(wv) = &tab.webview
             {
-                webview_hooks::suspend_webview(wv);
-                tab.is_suspended = true;
+                webview_hooks::suspend_webview(wv, tab.id, self.proxy.clone());
             }
         }
     }
@@ -1074,7 +1145,7 @@ impl BrowserApp {
             self.save_session_now();
         }
         if !self.is_pwa_mode && !self.ephemeral_test {
-            crash::clear_session_running(&self.storage.data_dir());
+            crash::clear_session_running(&self.storage.data_dir(), self.is_secondary_window);
         }
     }
 
@@ -1128,6 +1199,10 @@ impl BrowserApp {
                 let display = to_display_url(&url);
                 let host = extract_host(&display);
 
+                if started && tab_id == self.active_tab_id && self.find.open {
+                    self.find.current = 0;
+                    self.find.total = 0;
+                }
                 if started && let Ok(mut engine) = self.adblock.write() {
                     engine.reset_tab_stats(tab_id);
                 }
@@ -1343,9 +1418,34 @@ impl BrowserApp {
                     self.ui_dirty = true;
                 }
             }
+            BrowserEvent::TabSuspendResult { tab_id, suspended } => {
+                if !suspended {
+                    return;
+                }
+                let active_id = self.active_tab_id;
+                let split_id = self.split_tab_id;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if tab.is_visible || tab.id == active_id || split_id == Some(tab.id) {
+                        if let Some(wv) = &tab.webview {
+                            webview_hooks::resume_webview(wv);
+                        }
+                        tab.is_suspended = false;
+                    } else {
+                        tab.is_suspended = true;
+                    }
+                }
+            }
             BrowserEvent::RequestBlocked { tab_id } => {
                 if tab_id == self.active_tab_id || self.split_tab_id == Some(tab_id) {
-                    self.ui_dirty = true;
+                    let now = Instant::now();
+                    let due = self
+                        .last_blocked_ui_flush
+                        .map(|prev| now.duration_since(prev) >= Duration::from_millis(250))
+                        .unwrap_or(true);
+                    if due {
+                        self.last_blocked_ui_flush = Some(now);
+                        self.ui_dirty = true;
+                    }
                 }
             }
             BrowserEvent::PopupBlocked { tab_id, host } => {
@@ -1386,21 +1486,41 @@ impl BrowserApp {
                     self.show_toast("No se detectó un formulario de inicio de sesión visible");
                 }
             }
-            BrowserEvent::ElementPicked { host, selector } => {
+            BrowserEvent::ElementPicked { tab_id, selector } => {
+                let host = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+                    t.host_cell
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .or_else(|| extract_host(&t.url))
+                });
+                let Some(host) = host else { return };
                 if self.storage.add_custom_cosmetic_rule(&host, &selector) {
-                    self.apply_user_cosmetic_on_active_tab();
+                    self.apply_user_cosmetic_on_tab(tab_id);
                     self.show_toast(format!("Elemento bloqueado en {host}"));
                 }
                 self.ui_dirty = true;
             }
             BrowserEvent::LoginDetected {
-                host,
+                tab_id,
                 username,
                 password,
             } => {
                 if self.is_pwa_mode {
                     return;
                 }
+                let Some(host) = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+                    if t.is_private || !is_secure_autofill_url(&t.url) {
+                        return None;
+                    }
+                    t.host_cell
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .or_else(|| extract_host(&t.url))
+                }) else {
+                    return;
+                };
                 // Skip prompt if exact credential is already stored in unlocked vault
                 let already_saved = self.vault.is_unlocked()
                     && self
@@ -1472,13 +1592,20 @@ impl BrowserApp {
                 _ => {}
             },
             BrowserEvent::DownloadStarted {
+                tab_id,
                 id,
                 url,
                 path,
                 total_bytes,
             } => {
+                let is_private = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.is_private)
+                    .unwrap_or_else(|| self.active_tab().map(|t| t.is_private).unwrap_or(false));
                 self.storage
-                    .record_download_started(id, url, path, total_bytes);
+                    .record_download_started(id, url, path, total_bytes, is_private);
                 if !self.is_pwa_mode {
                     self.open_panel_to(PanelTab::Downloads);
                 } else {
@@ -1551,8 +1678,9 @@ impl BrowserApp {
                 self.show_toast(format!("Captura guardada: {name}"));
             }
             BrowserEvent::Toast(msg) => self.show_toast(msg),
-            BrowserEvent::HtmlFullscreenChanged(fs) => {
-                self.set_fullscreen(fs);
+            BrowserEvent::HtmlFullscreenChanged { tab_id, fullscreen } => {
+                self.fullscreen_tab_id = if fullscreen { Some(tab_id) } else { None };
+                self.set_fullscreen(fullscreen);
             }
             BrowserEvent::OpenNewTabUrl(url) => {
                 if is_dangerous_scheme(&url) {
@@ -1734,9 +1862,16 @@ impl BrowserApp {
                                     res.remote_updated_at;
                             }
                             self.storage.save_settings();
+                            if let Ok(mut engine) = self.adblock.write() {
+                                engine.sync_from_settings(&self.storage.settings);
+                            }
+                            if let Ok(mut perms) = self.permissions.write() {
+                                *perms = self.storage.settings.permissions.clone();
+                            }
                             self.userscripts.reload();
                             self.vault.lock();
                             self.sync_dirty_since = None;
+                            self.sync_page_shield_scripts_on_active_tab();
                             self.relayout();
                             self.sync_status = Some(format!(
                                 "{} {} módulos desde Gist privado",
@@ -1820,11 +1955,72 @@ fn build_internal_ui_webview(
     Ok(wv)
 }
 
+pub(super) fn escape_json_for_html_script(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() + 16);
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(super) fn is_secure_autofill_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    if url.starts_with("http://")
+        && let Some(host) = extract_host(url)
+    {
+        return matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    }
+    false
+}
+
 fn is_dangerous_download_path(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
+    let lower = path
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase();
     [
-        ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".scr",
-        ".com", ".pif", ".hta", ".lnk", ".reg", ".dll",
+        ".exe",
+        ".msi",
+        ".msp",
+        ".msix",
+        ".appx",
+        ".appinstaller",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".scr",
+        ".com",
+        ".pif",
+        ".hta",
+        ".lnk",
+        ".reg",
+        ".dll",
+        ".cpl",
+        ".msc",
+        ".jar",
+        ".iso",
+        ".img",
+        ".vhd",
+        ".vhdx",
+        ".chm",
+        ".scf",
+        ".url",
+        ".cab",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -1859,22 +2055,13 @@ fn parse_js_json_object(raw: &str) -> Option<serde_json::Value> {
 }
 
 fn open_file_in_os(path: &str) {
-    webview_hooks::open_file_native(path);
+    if Path::new(path).exists() {
+        webview_hooks::open_file_native(path);
+    }
 }
 
 fn reveal_file_in_os(path: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("explorer")
-            .arg(format!("/select,{path}"))
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            let _ = Command::new("xdg-open").arg(parent).spawn();
-        }
-    }
+    reveal_file_in_explorer(path);
 }
 
 fn logical_window_size(window: &Window) -> (u32, u32) {

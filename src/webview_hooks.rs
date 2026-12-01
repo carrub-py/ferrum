@@ -1,9 +1,10 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tao::event_loop::EventLoopProxy;
 use wry::WebView;
 
@@ -11,7 +12,9 @@ use crate::adblock::{AdBlockEngine, BlockCategory, BlockDecision};
 use crate::browser::{BrowserEvent, ContextMenuAction, ShortcutAction};
 use crate::extensions::ChromiumExtensionInfo;
 use crate::navigation::{extract_host, is_dangerous_scheme};
-use crate::storage::{BrowserStorage, DownloadStatus, generate_id};
+use crate::storage::{
+    BrowserStorage, DownloadStatus, PermissionMode, PermissionSettings, generate_id,
+};
 use crate::ui::SiteCookieInfo;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -39,6 +42,7 @@ pub fn attach_content_hooks(
     tab_id_cell: Arc<AtomicU64>,
     tab_host: Arc<RwLock<Option<String>>>,
     adblock: Arc<RwLock<AdBlockEngine>>,
+    permissions: Arc<RwLock<PermissionSettings>>,
     download_ops: DownloadOpsMap,
     proxy: EventLoopProxy<BrowserEvent>,
 ) {
@@ -46,6 +50,11 @@ pub fn attach_content_hooks(
         COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
         COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
         COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+        COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        COREWEBVIEW2_PERMISSION_STATE_DEFAULT, COREWEBVIEW2_PERMISSION_STATE_DENY,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
@@ -54,15 +63,16 @@ pub fn attach_content_hooks(
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_4, ICoreWebView2_8,
         ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_22,
-        ICoreWebView2Environment9, ICoreWebView2Profile6, ICoreWebView2Settings4,
+        ICoreWebView2Environment9, ICoreWebView2PermissionRequestedEventArgs3,
+        ICoreWebView2Profile6, ICoreWebView2Settings4,
     };
     use webview2_com::{
         BytesReceivedChangedEventHandler, ContainsFullScreenElementChangedEventHandler,
         ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
         DownloadStartingEventHandler, FaviconChangedEventHandler, HistoryChangedEventHandler,
         IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
-        NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-        WebResourceRequestedEventHandler, take_pwstr,
+        NewWindowRequestedEventHandler, PermissionRequestedEventHandler, SourceChangedEventHandler,
+        StateChangedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
     };
     use windows_core::{BOOL, HSTRING, Interface, PWSTR, w};
     use wry::WebViewExtWindows;
@@ -95,6 +105,56 @@ pub fn attach_content_hooks(
 
     unsafe {
         let mut token: i64 = 0;
+
+        // 0a. Native Per-Site & Global Permission Handler (Camera / Mic / Geo / Notifications / Sensors / Clipboard)
+        let perms_req = permissions;
+        let _ = core.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let uri = {
+                    let mut raw = PWSTR::null();
+                    if args.Uri(&mut raw).is_ok() {
+                        take_pwstr(raw)
+                    } else {
+                        String::new()
+                    }
+                };
+                let origin_host = extract_host(&uri);
+                let mut pkind = COREWEBVIEW2_PERMISSION_KIND::default();
+                let _ = args.PermissionKind(&mut pkind);
+
+                let kind_key = match pkind {
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => Some("notifications"),
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => Some("geolocation"),
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_CAMERA => Some("camera"),
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => Some("microphone"),
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS => Some("sensors"),
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => Some("clipboard"),
+                    _ => None,
+                };
+
+                if let Some(key) = kind_key {
+                    let mode = perms_req
+                        .read()
+                        .ok()
+                        .map(|p| p.resolve(origin_host.as_deref(), key))
+                        .unwrap_or(PermissionMode::Deny);
+                    let state = match mode {
+                        PermissionMode::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                        PermissionMode::Deny => COREWEBVIEW2_PERMISSION_STATE_DENY,
+                        PermissionMode::Ask => COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+                    };
+                    let _ = args.SetState(state);
+                    if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                        let _ = args3.SetSavesInProfile(false);
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
 
         // 0b. Native Popup Blocker & New Window Handler with IsUserInitiated + AdBlock check
         let tab_id_pop = tab_id_cell.clone();
@@ -359,20 +419,26 @@ pub fn attach_content_hooks(
             );
         }
 
-        // 4. Native HTML5 video fullscreen integration
+        // 4. Native HTML5 video fullscreen integration (tab-aware for Split View)
         let proxy_fs = proxy.clone();
+        let tab_id_fs = tab_id_cell.clone();
         let _ = core.add_ContainsFullScreenElementChanged(
             &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
                 let Some(wv) = sender else { return Ok(()) };
+                let tab_id = tab_id_fs.load(Ordering::Relaxed);
                 let mut is_fs = BOOL::default();
                 let _ = wv.ContainsFullScreenElement(&mut is_fs);
-                let _ = proxy_fs.send_event(BrowserEvent::HtmlFullscreenChanged(is_fs.as_bool()));
+                let _ = proxy_fs.send_event(BrowserEvent::HtmlFullscreenChanged {
+                    tab_id,
+                    fullscreen: is_fs.as_bool(),
+                });
                 Ok(())
             })),
             &mut token,
         );
 
         // 5. Real website favicons via native Chromium ICoreWebView2_15
+        let tab_id_dl_source = tab_id_cell.clone();
         if let Ok(core15) = core.cast::<ICoreWebView2_15>() {
             let proxy_fav = proxy.clone();
             let tab_id_fav = tab_id_cell;
@@ -398,7 +464,7 @@ pub fn attach_content_hooks(
             );
         }
 
-        // 6. Native Downloads with real-time byte progress + Pause / Resume / Cancel
+        // 6. Native Downloads with throttled byte progress + Pause / Resume / Cancel + COM token cleanup
         if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
             let proxy_dl = proxy.clone();
             let ops_map = download_ops;
@@ -432,14 +498,19 @@ pub fn attach_content_hooks(
                     };
 
                     let dl_id = generate_id("dl");
+                    let tab_id = tab_id_dl_source.load(Ordering::Relaxed);
                     ops_map.borrow_mut().insert(dl_id.clone(), op.clone());
 
                     let _ = proxy_dl.send_event(BrowserEvent::DownloadStarted {
+                        tab_id,
                         id: dl_id.clone(),
                         url: uri,
                         path: target.clone(),
                         total_bytes: total,
                     });
+
+                    let tokens_cell: Rc<Cell<(i64, i64)>> = Rc::new(Cell::new((0, 0)));
+                    let last_emit: Cell<Option<Instant>> = Cell::new(None);
 
                     let dl_id_prog = dl_id.clone();
                     let proxy_prog = proxy_dl.clone();
@@ -447,6 +518,13 @@ pub fn attach_content_hooks(
                     let _ = op.add_BytesReceivedChanged(
                         &BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
                             let Some(o) = op_opt else { return Ok(()) };
+                            let now = Instant::now();
+                            if let Some(prev) = last_emit.get()
+                                && now.duration_since(prev) < Duration::from_millis(120)
+                            {
+                                return Ok(());
+                            }
+                            last_emit.set(Some(now));
                             let mut rec: i64 = 0;
                             let mut tot: i64 = -1;
                             let _ = o.BytesReceived(&mut rec);
@@ -464,6 +542,7 @@ pub fn attach_content_hooks(
                     let dl_id_state = dl_id;
                     let proxy_state = proxy_dl.clone();
                     let ops_cleanup = ops_map.clone();
+                    let tokens_cleanup = tokens_cell.clone();
                     let mut stok: i64 = 0;
                     let _ = op.add_StateChanged(
                         &StateChangedEventHandler::create(Box::new(move |op_opt, _| {
@@ -471,8 +550,10 @@ pub fn attach_content_hooks(
                             let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
                             let _ = o.State(&mut st);
 
+                            let mut is_terminal = false;
                             let status = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                                 ops_cleanup.borrow_mut().remove(&dl_id_state);
+                                is_terminal = true;
                                 DownloadStatus::Completed
                             } else if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
                                 DownloadStatus::InProgress
@@ -483,12 +564,24 @@ pub fn attach_content_hooks(
                                     DownloadStatus::Paused
                                 } else {
                                     ops_cleanup.borrow_mut().remove(&dl_id_state);
+                                    is_terminal = true;
                                     DownloadStatus::Cancelled
                                 }
                             } else {
                                 ops_cleanup.borrow_mut().remove(&dl_id_state);
+                                is_terminal = true;
                                 DownloadStatus::Failed
                             };
+
+                            if is_terminal {
+                                let (p_t, s_t) = tokens_cleanup.get();
+                                if p_t != 0 {
+                                    let _ = o.remove_BytesReceivedChanged(p_t);
+                                }
+                                if s_t != 0 {
+                                    let _ = o.remove_StateChanged(s_t);
+                                }
+                            }
 
                             let mut final_path = None;
                             if status == DownloadStatus::Completed {
@@ -507,6 +600,7 @@ pub fn attach_content_hooks(
                         })),
                         &mut stok,
                     );
+                    tokens_cell.set((ptok, stok));
 
                     Ok(())
                 })),
@@ -729,8 +823,9 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_F5, VK_F11, VK_F12, VK_LEFT, VK_MENU,
-        VK_NUMPAD0, VK_OEM_5, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
+        GetKeyState, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_F3, VK_F4, VK_F5, VK_F6, VK_F11, VK_F12,
+        VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_5, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+        VK_RIGHT, VK_RMENU, VK_SHIFT, VK_SUBTRACT, VK_TAB,
     };
     use wry::WebViewExtWindows;
 
@@ -753,6 +848,13 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
                 let mut vk: u32 = 0;
                 args.VirtualKey(&mut vk)?;
 
+                // On Spanish / LatAm / ISO Windows layouts, AltGr synthesizes VK_LCONTROL + VK_RMENU.
+                // Never intercept AltGr combinations so users can type @, #, |, ~, \, {, }, [, ]!
+                let alt_gr = (GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
+                if alt_gr {
+                    return Ok(());
+                }
+
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -764,6 +866,7 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
                         k if k == b'N' as u32 && !shift => Some(ShortcutAction::NewWindow),
                         k if k == b'N' as u32 && shift => Some(ShortcutAction::NewPrivateTab),
                         k if k == b'W' as u32 && !shift => Some(ShortcutAction::CloseTab),
+                        k if k == VK_F4.0 as u32 && !shift => Some(ShortcutAction::CloseTab),
                         k if k == b'K' as u32 && !shift => Some(ShortcutAction::OpenCommands),
                         k if k == b'K' as u32 && shift => Some(ShortcutAction::DuplicateTab),
                         k if k == b'P' as u32 && !shift => Some(ShortcutAction::PrintPage),
@@ -777,8 +880,13 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
                         k if k == b'L' as u32 && !shift => Some(ShortcutAction::FocusOmnibox),
                         k if k == b'L' as u32 && shift => Some(ShortcutAction::QuickAutofill),
                         k if k == b'F' as u32 && !shift => Some(ShortcutAction::OpenFind),
+                        k if k == b'G' as u32 && !shift => Some(ShortcutAction::FindNext),
+                        k if k == b'G' as u32 && shift => Some(ShortcutAction::FindPrev),
+                        k if k == b'I' as u32 && shift => Some(ShortcutAction::OpenDevtools),
                         k if k == b'J' as u32 && !shift => Some(ShortcutAction::ToggleDownloads),
                         k if k == b'R' as u32 && !shift => Some(ShortcutAction::Reload),
+                        k if k == b'R' as u32 && shift => Some(ShortcutAction::HardReload),
+                        k if k == VK_F5.0 as u32 => Some(ShortcutAction::HardReload),
                         k if k == b'H' as u32 && !shift => Some(ShortcutAction::ToggleHistory),
                         k if k == b'D' as u32 && !shift => Some(ShortcutAction::ToggleBookmark),
                         k if k == b'B' as u32 && shift => Some(ShortcutAction::ToggleBookmarksBar),
@@ -799,6 +907,8 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
                         }
                         k if k == VK_TAB.0 as u32 && !shift => Some(ShortcutAction::NextTab),
                         k if k == VK_TAB.0 as u32 && shift => Some(ShortcutAction::PrevTab),
+                        k if k == VK_NEXT.0 as u32 && !shift => Some(ShortcutAction::NextTab),
+                        k if k == VK_PRIOR.0 as u32 && !shift => Some(ShortcutAction::PrevTab),
                         _ => None,
                     }
                 } else if alt && !ctrl && !shift {
@@ -806,9 +916,14 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
                         k if k == VK_LEFT.0 as u32 => Some(ShortcutAction::GoBack),
                         k if k == VK_RIGHT.0 as u32 => Some(ShortcutAction::GoForward),
                         k if k == b'R' as u32 => Some(ShortcutAction::ToggleReaderMode),
-                        k if k == b'D' as u32 => Some(ShortcutAction::ToggleForceDark),
+                        k if k == b'D' as u32 => Some(ShortcutAction::FocusOmnibox),
                         k if k == b'P' as u32 => Some(ShortcutAction::TogglePiP),
                         k if k == b'E' as u32 => Some(ShortcutAction::StartElementPicker),
+                        _ => None,
+                    }
+                } else if alt && !ctrl && shift {
+                    match vk {
+                        k if k == b'D' as u32 => Some(ShortcutAction::ToggleForceDark),
                         _ => None,
                     }
                 } else if ctrl && alt && !shift {
@@ -818,11 +933,17 @@ pub fn attach_accelerator_hooks(webview: &WebView, proxy: EventLoopProxy<Browser
                         ),
                         _ => None,
                     }
-                } else if shift && !ctrl && !alt && vk == VK_ESCAPE.0 as u32 {
-                    Some(ShortcutAction::OpenTaskManager)
+                } else if shift && !ctrl && !alt {
+                    match vk {
+                        k if k == VK_ESCAPE.0 as u32 => Some(ShortcutAction::OpenTaskManager),
+                        k if k == VK_F3.0 as u32 => Some(ShortcutAction::FindPrev),
+                        _ => None,
+                    }
                 } else if !ctrl && !alt && !shift {
                     match vk {
+                        k if k == VK_F3.0 as u32 => Some(ShortcutAction::FindNext),
                         k if k == VK_F5.0 as u32 => Some(ShortcutAction::Reload),
+                        k if k == VK_F6.0 as u32 => Some(ShortcutAction::FocusOmnibox),
                         k if k == VK_F11.0 as u32 => Some(ShortcutAction::ToggleFullscreen),
                         k if k == VK_F12.0 as u32 => Some(ShortcutAction::OpenDevtools),
                         k if k == VK_ESCAPE.0 as u32 => Some(ShortcutAction::EscapePressed),
@@ -921,7 +1042,7 @@ pub fn list_site_cookies(
     }
 }
 
-/// Deletes a single cookie by name, domain, and path via `ICoreWebView2CookieManager`.
+/// Deletes a single cookie by exact `(name, domain, path)` match via `ICoreWebView2CookieManager::DeleteCookie`.
 #[cfg(target_os = "windows")]
 pub fn delete_single_cookie(
     webview: &WebView,
@@ -933,24 +1054,90 @@ pub fn delete_single_cookie(
     proxy: EventLoopProxy<BrowserEvent>,
 ) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
-    use windows_core::{HSTRING, Interface};
+    use webview2_com::{GetCookiesCompletedHandler, take_pwstr};
+    use windows_core::{BOOL, HSTRING, Interface, PWSTR};
     use wry::WebViewExtWindows;
 
     let core = webview.webview();
+    let target_name = name.to_string();
+    let target_domain = domain.to_string();
+    let target_path = path.to_string();
+
     unsafe {
-        if let Ok(core2) = core.cast::<ICoreWebView2_2>()
-            && let Ok(mgr) = core2.CookieManager()
-        {
-            let n_h = HSTRING::from(name);
-            let d_h = HSTRING::from(domain);
-            let p_h = HSTRING::from(path);
-            let _ = mgr.DeleteCookiesWithDomainAndPath(&n_h, &d_h, &p_h);
-        }
+        let Ok(core2) = core.cast::<ICoreWebView2_2>() else {
+            return;
+        };
+        let Ok(mgr) = core2.CookieManager() else {
+            return;
+        };
+        let mgr_del = mgr.clone();
+        let uri_h = HSTRING::from(site_url);
+        let _ = mgr.GetCookies(
+            &uri_h,
+            &GetCookiesCompletedHandler::create(Box::new(move |_hr, list_opt| {
+                let mut out = Vec::new();
+                if let Some(list) = list_opt {
+                    let mut count = 0u32;
+                    let _ = list.Count(&mut count);
+                    for i in 0..count {
+                        if let Ok(cookie) = list.GetValueAtIndex(i) {
+                            let mut raw_n = PWSTR::null();
+                            let mut raw_d = PWSTR::null();
+                            let mut raw_p = PWSTR::null();
+                            let c_name = if cookie.Name(&mut raw_n).is_ok() {
+                                take_pwstr(raw_n)
+                            } else {
+                                continue;
+                            };
+                            let c_domain = if cookie.Domain(&mut raw_d).is_ok() {
+                                take_pwstr(raw_d)
+                            } else {
+                                String::new()
+                            };
+                            let c_path = if cookie.Path(&mut raw_p).is_ok() {
+                                take_pwstr(raw_p)
+                            } else {
+                                "/".to_string()
+                            };
+
+                            if c_name == target_name
+                                && c_domain == target_domain
+                                && c_path == target_path
+                            {
+                                let _ = mgr_del.DeleteCookie(&cookie);
+                                continue;
+                            }
+
+                            if out.len() < 80 {
+                                let mut http_only = BOOL::default();
+                                let mut secure = BOOL::default();
+                                let mut session = BOOL::default();
+                                let _ = cookie.IsHttpOnly(&mut http_only);
+                                let _ = cookie.IsSecure(&mut secure);
+                                let _ = cookie.IsSession(&mut session);
+                                out.push(SiteCookieInfo {
+                                    name: c_name,
+                                    domain: c_domain,
+                                    path: c_path,
+                                    is_http_only: http_only.as_bool(),
+                                    is_secure: secure.as_bool(),
+                                    is_session: session.as_bool(),
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = proxy.send_event(BrowserEvent::SiteCookiesLoaded {
+                    host: host_label.clone(),
+                    cookies: out,
+                });
+                Ok(())
+            })),
+        );
     }
-    list_site_cookies(webview, site_url, host_label, proxy);
 }
 
-/// Deletes all cookies & web storage for the active site only (via `ICoreWebView2_2::CookieManager`).
+/// Deletes all cookies & web storage (localStorage, sessionStorage, Cache API, IndexedDB) for the active site.
 #[cfg(target_os = "windows")]
 pub fn clear_site_cookies(
     webview: &WebView,
@@ -963,8 +1150,12 @@ pub fn clear_site_cookies(
     use windows_core::{HSTRING, Interface};
     use wry::WebViewExtWindows;
 
-    let _ = webview
-        .evaluate_script("try { localStorage.clear(); sessionStorage.clear(); } catch(_) {}");
+    let _ = webview.evaluate_script(
+        "try { localStorage.clear(); sessionStorage.clear(); \
+         if (window.caches && caches.keys) caches.keys().then(ks => ks.forEach(k => caches.delete(k))); \
+         if (window.indexedDB && indexedDB.databases) indexedDB.databases().then(dbs => dbs.forEach(db => db.name && indexedDB.deleteDatabase(db.name))); \
+         } catch(_) {}",
+    );
 
     let core = webview.webview();
     unsafe {
@@ -998,6 +1189,42 @@ pub fn clear_site_cookies(
                 )));
                 Ok(())
             })),
+        );
+    }
+}
+
+/// Clears all browsing data (cookies, cache, IndexedDB, DOM storage, service workers) in a WebView2 profile.
+#[cfg(target_os = "windows")]
+pub fn clear_profile_browsing_data(webview: &WebView) {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_13, ICoreWebView2Profile2};
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    unsafe {
+        if let Ok(core13) = webview.webview().cast::<ICoreWebView2_13>()
+            && let Ok(profile) = core13.Profile()
+            && let Ok(p2) = profile.cast::<ICoreWebView2Profile2>()
+        {
+            let _ = p2.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(
+                |_| Ok(()),
+            )));
+        }
+    }
+}
+
+/// Performs a Chromium cache-bypassing hard reload (`Ctrl+Shift+R` / `Ctrl+F5`).
+#[cfg(target_os = "windows")]
+pub fn hard_reload(webview: &WebView) {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::w;
+    use wry::WebViewExtWindows;
+
+    unsafe {
+        let _ = webview.webview().CallDevToolsProtocolMethod(
+            w!("Page.reload"),
+            w!("{\"ignoreCache\":true}"),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
         );
     }
 }
@@ -1335,7 +1562,7 @@ pub fn hide_webview_smooth(webview: &WebView) {
 /// Suspends a hidden WebView2 via `ICoreWebView2_3::TrySuspend` so Chromium frees V8/compositor
 /// memory while preserving full DOM/scroll state for instant (~1-3ms) `resume_webview()`.
 #[cfg(target_os = "windows")]
-pub fn suspend_webview(webview: &WebView) {
+pub fn suspend_webview(webview: &WebView, tab_id: u64, proxy: EventLoopProxy<BrowserEvent>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
@@ -1343,7 +1570,15 @@ pub fn suspend_webview(webview: &WebView) {
 
     unsafe {
         if let Ok(core3) = webview.webview().cast::<ICoreWebView2_3>() {
-            let _ = core3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
+            let _ = core3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
+                move |hr, is_successful| {
+                    let _ = proxy.send_event(BrowserEvent::TabSuspendResult {
+                        tab_id,
+                        suspended: hr.is_ok() && is_successful,
+                    });
+                    Ok(())
+                },
+            )));
         }
     }
 }
@@ -1452,6 +1687,7 @@ pub fn capture_screenshot_png(
                 if hr.is_ok() {
                     let _ = proxy.send_event(BrowserEvent::ScreenshotSaved(target_path.clone()));
                 } else {
+                    let _ = std::fs::remove_file(&target_path);
                     let _ = proxy.send_event(BrowserEvent::Toast(
                         "Error al capturar pantalla.".to_string(),
                     ));
@@ -1491,42 +1727,97 @@ pub fn cancel_download(ops: &DownloadOpsMap, id: &str) {
 
 #[cfg(target_os = "windows")]
 pub fn copy_text_to_clipboard(text: &str) -> bool {
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    copy_text_to_clipboard_inner(text, false)
+}
+
+#[cfg(target_os = "windows")]
+fn copy_text_to_clipboard_inner(text: &str, exclude_from_history_and_cloud: bool) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_core::w;
+    use zeroize::Zeroize;
 
     const CF_UNICODETEXT: u32 = 13;
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * std::mem::size_of::<u16>();
 
-    unsafe {
+    let ok = unsafe {
         if OpenClipboard(None).is_err() {
+            if exclude_from_history_and_cloud {
+                wide.zeroize();
+            }
             return false;
         }
         let _ = EmptyClipboard();
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
             let _ = CloseClipboard();
+            if exclude_from_history_and_cloud {
+                wide.zeroize();
+            }
             return false;
         };
         let ptr = GlobalLock(hmem);
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
-            let _ = GlobalUnlock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            let _ = CloseClipboard();
+            if exclude_from_history_and_cloud {
+                wide.zeroize();
+            }
+            return false;
         }
-        let ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(HGLOBAL(hmem.0).0))).is_ok();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        let text_ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(HGLOBAL(hmem.0).0))).is_ok();
+        if !text_ok {
+            let _ = GlobalFree(Some(hmem));
+        } else if exclude_from_history_and_cloud {
+            // Prevent Windows 10/11 Win+V Clipboard History, Cloud Sync, and monitors from storing Vault secrets
+            let set_dword_format = |fmt_id: u32, val: u32| {
+                if fmt_id == 0 {
+                    return;
+                }
+                if let Ok(hm) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) {
+                    let p = GlobalLock(hm) as *mut u32;
+                    if !p.is_null() {
+                        *p = val;
+                        let _ = GlobalUnlock(hm);
+                        if SetClipboardData(fmt_id, Some(HANDLE(HGLOBAL(hm.0).0))).is_err() {
+                            let _ = GlobalFree(Some(hm));
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hm));
+                    }
+                }
+            };
+            let fmt_excl =
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+            let fmt_hist = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+            let fmt_cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+            set_dword_format(fmt_excl, 1);
+            set_dword_format(fmt_hist, 0);
+            set_dword_format(fmt_cloud, 0);
+        }
+
         let _ = CloseClipboard();
-        ok
+        text_ok
+    };
+
+    if exclude_from_history_and_cloud {
+        wide.zeroize();
     }
+    ok
 }
 
-/// Copies a sensitive secret (such as a password) to the clipboard and automatically clears it
-/// after `delay_secs` seconds IF AND ONLY IF the clipboard still contains that exact secret.
+/// Copies a sensitive secret (such as a password) to the clipboard (excluded from Win+V & Cloud Sync)
+/// and automatically clears it after `delay_secs` IF AND ONLY IF the clipboard still contains that exact secret.
 #[cfg(target_os = "windows")]
 pub fn copy_secret_with_auto_clear(secret: &str, delay_secs: u64) -> bool {
     use zeroize::Zeroize;
-    if !copy_text_to_clipboard(secret) {
+    if !copy_text_to_clipboard_inner(secret, true) {
         return false;
     }
     let mut expected = secret.to_string();
@@ -1544,7 +1835,7 @@ fn clear_clipboard_if_matches(expected: &str) {
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use zeroize::Zeroize;
 
     const CF_UNICODETEXT: u32 = 13;
@@ -1555,17 +1846,20 @@ fn clear_clipboard_if_matches(expected: &str) {
         let mut should_clear = false;
         if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
             let hglobal = HGLOBAL(handle.0);
-            let ptr = GlobalLock(hglobal) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while len < 4096 && *ptr.add(len) != 0 {
-                    len += 1;
+            let max_u16 = (GlobalSize(hglobal) / std::mem::size_of::<u16>()).min(4096);
+            if max_u16 > 0 {
+                let ptr = GlobalLock(hglobal) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < max_u16 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let mut current = String::from_utf16_lossy(slice);
+                    should_clear = current == expected;
+                    current.zeroize();
+                    let _ = GlobalUnlock(hglobal);
                 }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                let mut current = String::from_utf16_lossy(slice);
-                should_clear = current == expected;
-                current.zeroize();
-                let _ = GlobalUnlock(hglobal);
             }
         }
         if should_clear {
@@ -1735,6 +2029,7 @@ pub fn apply_windows11_frame_styling(window: &tao::window::Window) {
 /// so the main event loop stays completely responsive, then returns the picked path via `BrowserEvent`.
 #[cfg(target_os = "windows")]
 pub fn pick_native_path_async(
+    owner_hwnd_raw: isize,
     folder_mode: bool,
     title: String,
     filter_label: Option<String>,
@@ -1742,6 +2037,7 @@ pub fn pick_native_path_async(
     target: String,
     proxy: EventLoopProxy<BrowserEvent>,
 ) {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
@@ -1779,7 +2075,12 @@ pub fn pick_native_path_async(
                 let _ = dialog.SetFileTypes(&filters);
             }
 
-            dialog.Show(None).ok()?;
+            let owner = if owner_hwnd_raw != 0 {
+                Some(HWND(owner_hwnd_raw as *mut _))
+            } else {
+                None
+            };
+            dialog.Show(owner).ok()?;
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let path = raw.to_string().ok();
@@ -1801,6 +2102,7 @@ pub fn pick_native_path_async(
 
 #[cfg(not(target_os = "windows"))]
 pub fn pick_native_path_async(
+    _owner_hwnd_raw: isize,
     _folder_mode: bool,
     _title: String,
     _filter_label: Option<String>,
@@ -1818,6 +2120,7 @@ pub fn attach_content_hooks(
     _tab_id_cell: Arc<AtomicU64>,
     _tab_host: Arc<RwLock<Option<String>>>,
     _adblock: Arc<RwLock<AdBlockEngine>>,
+    _permissions: Arc<RwLock<PermissionSettings>>,
     _download_ops: DownloadOpsMap,
     _proxy: EventLoopProxy<BrowserEvent>,
 ) {
@@ -1850,6 +2153,12 @@ pub fn clear_site_cookies(
     _host_label: String,
     _proxy: EventLoopProxy<BrowserEvent>,
 ) {
+}
+#[cfg(not(target_os = "windows"))]
+pub fn clear_profile_browsing_data(_webview: &WebView) {}
+#[cfg(not(target_os = "windows"))]
+pub fn hard_reload(webview: &WebView) {
+    let _ = webview.reload();
 }
 #[cfg(not(target_os = "windows"))]
 pub fn add_browser_extension(
@@ -1899,7 +2208,7 @@ pub fn hide_webview_smooth(webview: &WebView) {
     let _ = webview.set_visible(false);
 }
 #[cfg(not(target_os = "windows"))]
-pub fn suspend_webview(_webview: &WebView) {}
+pub fn suspend_webview(_webview: &WebView, _tab_id: u64, _proxy: EventLoopProxy<BrowserEvent>) {}
 #[cfg(not(target_os = "windows"))]
 pub fn resume_webview(_webview: &WebView) {}
 #[cfg(not(target_os = "windows"))]

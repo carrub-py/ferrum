@@ -31,30 +31,26 @@ pub fn detect_browsers() -> Vec<DetectedBrowser> {
         .map(|&(id, name)| DetectedBrowser {
             id: id.to_string(),
             name: name.to_string(),
-            available: bookmarks_file_for(id).map(|p| p.exists()).unwrap_or(false),
+            available: !bookmarks_files_for(id).is_empty(),
         })
         .collect()
 }
 
 pub fn read_chromium_bookmarks(browser_id: &str) -> Result<Vec<ImportedBookmark>, String> {
-    let path = bookmarks_file_for(browser_id)
-        .ok_or_else(|| "Navegador no soportado para importación.".to_string())?;
-    if !path.exists() {
-        return Err(format!(
-            "No se encontró el archivo de marcadores ({}).",
-            path.display()
-        ));
+    let paths = bookmarks_files_for(browser_id);
+    if paths.is_empty() {
+        return Err("No se encontraron archivos de marcadores para ese navegador.".to_string());
     }
 
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("No se pudo leer el archivo de marcadores: {e}"))?;
-    let root: Value =
-        serde_json::from_str(&raw).map_err(|_| "Archivo Bookmarks inválido.".to_string())?;
-
     let mut out = Vec::new();
-    if let Some(roots) = root.get("roots").and_then(|v| v.as_object()) {
-        for node in roots.values() {
-            collect_nodes(node, None, true, &mut out);
+    for path in paths {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(root) = serde_json::from_str::<Value>(&raw)
+            && let Some(roots) = root.get("roots").and_then(|v| v.as_object())
+        {
+            for node in roots.values() {
+                collect_nodes(node, None, true, &mut out);
+            }
         }
     }
     Ok(out)
@@ -105,52 +101,54 @@ fn collect_nodes(
     }
 }
 
-fn bookmarks_file_for(browser_id: &str) -> Option<PathBuf> {
-    let local = dirs::data_local_dir()?;
+fn bookmarks_files_for(browser_id: &str) -> Vec<PathBuf> {
+    let Some(local) = dirs::data_local_dir() else {
+        return Vec::new();
+    };
     let roaming = dirs::data_dir();
+    let collect_user_data = |user_data: PathBuf| -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let def = user_data.join("Default").join("Bookmarks");
+        if def.exists() {
+            found.push(def);
+        }
+        for n in 1..=8 {
+            let p = user_data.join(format!("Profile {n}")).join("Bookmarks");
+            if p.exists() {
+                found.push(p);
+            }
+        }
+        found
+    };
     match browser_id {
-        "chrome" => Some(
-            local
-                .join("Google")
-                .join("Chrome")
-                .join("User Data")
-                .join("Default")
-                .join("Bookmarks"),
-        ),
-        "edge" => Some(
-            local
-                .join("Microsoft")
-                .join("Edge")
-                .join("User Data")
-                .join("Default")
-                .join("Bookmarks"),
-        ),
-        "brave" => Some(
+        "chrome" => collect_user_data(local.join("Google").join("Chrome").join("User Data")),
+        "edge" => collect_user_data(local.join("Microsoft").join("Edge").join("User Data")),
+        "brave" => collect_user_data(
             local
                 .join("BraveSoftware")
                 .join("Brave-Browser")
-                .join("User Data")
-                .join("Default")
-                .join("Bookmarks"),
+                .join("User Data"),
         ),
-        "vivaldi" => Some(
-            local
-                .join("Vivaldi")
-                .join("User Data")
-                .join("Default")
-                .join("Bookmarks"),
-        ),
-        "opera" => roaming.map(|r| {
-            r.join("Opera Software")
-                .join("Opera Stable")
-                .join("Bookmarks")
-        }),
-        "opera_gx" => roaming.map(|r| {
-            r.join("Opera Software")
-                .join("Opera GX Stable")
-                .join("Bookmarks")
-        }),
-        _ => None,
+        "vivaldi" => collect_user_data(local.join("Vivaldi").join("User Data")),
+        "opera" => roaming
+            .map(|r| {
+                r.join("Opera Software")
+                    .join("Opera Stable")
+                    .join("Bookmarks")
+            })
+            .filter(|p| p.exists())
+            .into_iter()
+            .collect(),
+        "opera_gx" => roaming
+            .map(|r| {
+                r.join("Opera Software")
+                    .join("Opera GX Stable")
+                    .join("Bookmarks")
+            })
+            .filter(|p| p.exists())
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

@@ -1,10 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::navigation::{SearchEngine, is_internal_url};
+use crate::navigation::{SearchEngine, is_dangerous_scheme, is_internal_url};
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_HISTORY_ITEMS: usize = 3000;
 const MAX_DOWNLOAD_ITEMS: usize = 120;
@@ -69,6 +72,8 @@ pub struct DownloadItem {
     pub total_bytes: Option<u64>,
     #[serde(default)]
     pub speed_bps: u64,
+    #[serde(default, skip_serializing)]
+    pub is_private: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,9 +144,13 @@ pub enum PermissionMode {
 pub struct PermissionSettings {
     pub notifications: PermissionMode,
     pub geolocation: PermissionMode,
-    pub camera_mic: PermissionMode,
+    #[serde(alias = "camera_mic")]
+    pub camera: PermissionMode,
+    pub microphone: PermissionMode,
     pub sensors: PermissionMode,
     pub clipboard: PermissionMode,
+    #[serde(default)]
+    pub site_overrides: HashMap<String, HashMap<String, PermissionMode>>,
 }
 
 impl Default for PermissionSettings {
@@ -149,10 +158,122 @@ impl Default for PermissionSettings {
         Self {
             notifications: PermissionMode::Deny,
             geolocation: PermissionMode::Deny,
-            camera_mic: PermissionMode::Ask,
+            camera: PermissionMode::Ask,
+            microphone: PermissionMode::Ask,
             sensors: PermissionMode::Deny,
             clipboard: PermissionMode::Ask,
+            site_overrides: HashMap::new(),
         }
+    }
+}
+
+impl PermissionSettings {
+    pub fn is_valid_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "notifications" | "geolocation" | "camera" | "microphone" | "sensors" | "clipboard"
+        )
+    }
+
+    pub fn global_for(&self, kind: &str) -> PermissionMode {
+        match kind {
+            "notifications" => self.notifications,
+            "geolocation" => self.geolocation,
+            "camera" => self.camera,
+            "microphone" => self.microphone,
+            "camera_mic" => {
+                if self.camera == PermissionMode::Deny || self.microphone == PermissionMode::Deny {
+                    PermissionMode::Deny
+                } else if self.camera == PermissionMode::Allow
+                    && self.microphone == PermissionMode::Allow
+                {
+                    PermissionMode::Allow
+                } else {
+                    PermissionMode::Ask
+                }
+            }
+            "sensors" => self.sensors,
+            "clipboard" => self.clipboard,
+            _ => PermissionMode::Deny,
+        }
+    }
+
+    pub fn set_global(&mut self, kind: &str, mode: PermissionMode) -> bool {
+        match kind {
+            "notifications" => self.notifications = mode,
+            "geolocation" => self.geolocation = mode,
+            "camera" => self.camera = mode,
+            "microphone" => self.microphone = mode,
+            "camera_mic" => {
+                self.camera = mode;
+                self.microphone = mode;
+            }
+            "sensors" => self.sensors = mode,
+            "clipboard" => self.clipboard = mode,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn site_override_for(&self, host: &str, kind: &str) -> Option<PermissionMode> {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return None;
+        }
+        self.site_overrides
+            .get(&h)
+            .and_then(|map| map.get(kind).copied())
+    }
+
+    pub fn resolve(&self, host: Option<&str>, kind: &str) -> PermissionMode {
+        if let Some(h) = host
+            && let Some(override_mode) = self.site_override_for(h, kind)
+        {
+            return override_mode;
+        }
+        self.global_for(kind)
+    }
+
+    pub fn set_site_override(
+        &mut self,
+        host: &str,
+        kind: &str,
+        mode: Option<PermissionMode>,
+    ) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() || (!Self::is_valid_kind(kind) && kind != "camera_mic") {
+            return false;
+        }
+        if kind == "camera_mic" {
+            let a = self.set_site_override(&h, "camera", mode);
+            let b = self.set_site_override(&h, "microphone", mode);
+            return a || b;
+        }
+        match mode {
+            Some(m) => {
+                self.site_overrides
+                    .entry(h)
+                    .or_default()
+                    .insert(kind.to_string(), m);
+            }
+            None => {
+                if let Some(map) = self.site_overrides.get_mut(&h) {
+                    map.remove(kind);
+                    if map.is_empty() {
+                        self.site_overrides.remove(&h);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn site_overrides_for_host(&self, host: &str) -> HashMap<String, PermissionMode> {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return HashMap::new();
+        }
+        self.site_overrides.get(&h).cloned().unwrap_or_default()
     }
 }
 
@@ -354,6 +475,10 @@ impl BrowserStorage {
         }
         if settings.workspaces.is_empty() {
             settings.workspaces = default_workspaces();
+        } else {
+            for ws in &mut settings.workspaces {
+                ws.accent = sanitize_hex_color(&ws.accent, "#a1a1aa");
+            }
         }
 
         Self {
@@ -410,11 +535,11 @@ impl BrowserStorage {
     pub fn add_custom_cosmetic_rule(&mut self, host: &str, selector: &str) -> bool {
         let h = host.trim().to_ascii_lowercase();
         let s = selector.trim().to_string();
-        if h.is_empty() || s.is_empty() {
+        if h.is_empty() || !is_safe_css_selector(&s) {
             return false;
         }
         let list = self.settings.custom_cosmetic_rules.entry(h).or_default();
-        if list.contains(&s) {
+        if list.contains(&s) || list.len() >= 256 {
             return false;
         }
         list.push(s);
@@ -438,7 +563,12 @@ impl BrowserStorage {
         self.settings
             .custom_cosmetic_rules
             .get(&h)
-            .cloned()
+            .map(|list| {
+                list.iter()
+                    .filter(|s| is_safe_css_selector(s))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -447,10 +577,12 @@ impl BrowserStorage {
         if list.is_empty() {
             None
         } else {
-            Some(format!(
-                "{} {{ display: none !important; visibility: hidden !important; }}",
-                list.join(", ")
-            ))
+            let mut css = String::with_capacity(list.len() * 72);
+            for sel in list {
+                css.push_str(&sel);
+                css.push_str(" { display: none !important; visibility: hidden !important; }\n");
+            }
+            Some(css)
         }
     }
 
@@ -480,13 +612,8 @@ impl BrowserStorage {
         let dir = Self::downloads_dir();
         let _ = fs::create_dir_all(&dir);
 
-        let clean_name = std::path::Path::new(suggested_filename)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or("descarga.bin");
-
-        let candidate = dir.join(clean_name);
+        let clean_name = sanitize_download_filename(suggested_filename);
+        let candidate = dir.join(&clean_name);
         if !candidate.exists() {
             return candidate;
         }
@@ -494,6 +621,7 @@ impl BrowserStorage {
         let stem = candidate
             .file_stem()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("descarga");
         let ext = candidate
             .extension()
@@ -533,7 +661,9 @@ impl BrowserStorage {
     }
 
     pub fn save_downloads(&self) {
-        let _ = write_json(&self.data_dir.join("downloads.json"), &self.downloads);
+        let persisted: Vec<&DownloadItem> =
+            self.downloads.iter().filter(|d| !d.is_private).collect();
+        let _ = write_json(&self.data_dir.join("downloads.json"), &persisted);
     }
 
     pub fn save_notes(&self) {
@@ -552,10 +682,11 @@ impl BrowserStorage {
     }
 
     pub fn toggle_bookmark(&mut self, title: &str, url: &str) -> bool {
-        if url.is_empty() || is_internal_url(url) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || is_internal_url(trimmed) || is_dangerous_scheme(trimmed) {
             return false;
         }
-        let norm = normalize_url_key(url);
+        let norm = normalize_url_key(trimmed);
         if let Some(pos) = self
             .bookmarks
             .iter()
@@ -566,14 +697,14 @@ impl BrowserStorage {
             false
         } else {
             let clean_title = if title.trim().is_empty() {
-                url.to_string()
+                trimmed.to_string()
             } else {
                 title.trim().to_string()
             };
             self.bookmarks.push(Bookmark {
                 id: generate_id("bm"),
                 title: clean_title,
-                url: url.to_string(),
+                url: trimmed.to_string(),
                 folder: None,
                 created_at: unix_now(),
             });
@@ -583,10 +714,11 @@ impl BrowserStorage {
     }
 
     pub fn add_bookmark_in_folder(&mut self, title: &str, url: &str, folder: Option<&str>) -> bool {
-        if url.trim().is_empty() || is_internal_url(url) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || is_internal_url(trimmed) || is_dangerous_scheme(trimmed) {
             return false;
         }
-        let norm = normalize_url_key(url);
+        let norm = normalize_url_key(trimmed);
         if self
             .bookmarks
             .iter()
@@ -595,7 +727,7 @@ impl BrowserStorage {
             return false;
         }
         let clean_title = if title.trim().is_empty() {
-            url.trim().to_string()
+            trimmed.to_string()
         } else {
             title.trim().to_string()
         };
@@ -605,12 +737,61 @@ impl BrowserStorage {
         self.bookmarks.push(Bookmark {
             id: generate_id("bm"),
             title: clean_title,
-            url: url.trim().to_string(),
+            url: trimmed.to_string(),
             folder: clean_folder,
             created_at: unix_now(),
         });
         self.save_bookmarks();
         true
+    }
+
+    /// Imports many bookmarks in O(N) time with a single atomic disk write.
+    pub fn import_bookmarks_batch(
+        &mut self,
+        items: Vec<(String, String, Option<String>)>,
+    ) -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+        let mut seen: HashSet<String> = self
+            .bookmarks
+            .iter()
+            .map(|b| normalize_url_key(&b.url))
+            .collect();
+        let now = unix_now();
+        let mut added = 0usize;
+
+        for (title, url, folder) in items {
+            let trimmed = url.trim();
+            if trimmed.is_empty() || is_internal_url(trimmed) || is_dangerous_scheme(trimmed) {
+                continue;
+            }
+            let norm = normalize_url_key(trimmed);
+            if !seen.insert(norm) {
+                continue;
+            }
+            let clean_title = if title.trim().is_empty() {
+                trimmed.to_string()
+            } else {
+                title.trim().to_string()
+            };
+            let clean_folder = folder
+                .map(|f| f.trim().chars().take(36).collect::<String>())
+                .filter(|f| !f.is_empty());
+            self.bookmarks.push(Bookmark {
+                id: generate_id("bm"),
+                title: clean_title,
+                url: trimmed.to_string(),
+                folder: clean_folder,
+                created_at: now,
+            });
+            added += 1;
+        }
+
+        if added > 0 {
+            self.save_bookmarks();
+        }
+        added
     }
 
     pub fn update_bookmark(
@@ -621,7 +802,10 @@ impl BrowserStorage {
         folder: Option<&str>,
     ) -> bool {
         let trimmed_url = url.trim();
-        if trimmed_url.is_empty() || is_internal_url(trimmed_url) {
+        if trimmed_url.is_empty()
+            || is_internal_url(trimmed_url)
+            || is_dangerous_scheme(trimmed_url)
+        {
             return false;
         }
         let Some(bm) = self.bookmarks.iter_mut().find(|b| b.id == id) else {
@@ -788,12 +972,26 @@ impl BrowserStorage {
         self.save_history();
     }
 
+    pub fn search_history(&self, query: &str, limit: usize) -> Vec<HistoryEntry> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.history.iter().take(limit).cloned().collect();
+        }
+        self.history
+            .iter()
+            .filter(|h| h.title.to_lowercase().contains(&q) || h.url.to_lowercase().contains(&q))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
     pub fn record_download_started(
         &mut self,
         id: String,
         url: String,
         path: PathBuf,
         total_bytes: Option<u64>,
+        is_private: bool,
     ) {
         let filename = path
             .file_name()
@@ -814,12 +1012,15 @@ impl BrowserStorage {
                 bytes_received: 0,
                 total_bytes,
                 speed_bps: 0,
+                is_private,
             },
         );
         if self.downloads.len() > MAX_DOWNLOAD_ITEMS {
             self.downloads.truncate(MAX_DOWNLOAD_ITEMS);
         }
-        self.save_downloads();
+        if !is_private {
+            self.save_downloads();
+        }
     }
 
     pub fn update_download_progress(&mut self, id: &str, received: u64, total: Option<u64>) {
@@ -853,7 +1054,10 @@ impl BrowserStorage {
             if !matches!(status, DownloadStatus::InProgress) {
                 item.speed_bps = 0;
             }
-            self.save_downloads();
+            let is_private = item.is_private;
+            if !is_private {
+                self.save_downloads();
+            }
         }
     }
 
@@ -915,11 +1119,7 @@ impl BrowserStorage {
             } else {
                 clean.to_string()
             },
-            accent: if accent.trim().is_empty() {
-                "#a1a1aa".to_string()
-            } else {
-                accent.trim().to_string()
-            },
+            accent: sanitize_hex_color(accent, "#a1a1aa"),
             isolated_container: isolated,
         };
         self.settings.workspaces.push(ws.clone());
@@ -1185,19 +1385,140 @@ pub fn recent_day_keys(days: usize) -> Vec<String> {
         .collect()
 }
 
+pub fn sanitize_hex_color(raw: &str, default: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && (hex.len() == 3 || hex.len() == 6)
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return format!("#{}", hex.to_ascii_lowercase());
+    }
+    default.to_string()
+}
+
+pub fn is_safe_css_selector(selector: &str) -> bool {
+    let s = selector.trim();
+    if s.is_empty() || s.len() > 240 {
+        return false;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut brackets = 0i32;
+    let mut parens = 0i32;
+    for c in s.chars() {
+        if c.is_control() || matches!(c, '{' | '}' | ';' | '@' | '\\' | '<') {
+            return false;
+        }
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '[' if !in_single && !in_double => brackets += 1,
+            ']' if !in_single && !in_double => {
+                brackets -= 1;
+                if brackets < 0 {
+                    return false;
+                }
+            }
+            '(' if !in_single && !in_double => parens += 1,
+            ')' if !in_single && !in_double => {
+                parens -= 1;
+                if parens < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_single || in_double || brackets != 0 || parens != 0 {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    !lower.contains("/*") && !lower.contains("*/") && !lower.contains("url(")
+}
+
+fn sanitize_download_filename(suggested_filename: &str) -> String {
+    let base = std::path::Path::new(suggested_filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned
+        .trim_start_matches(' ')
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .take(200)
+        .collect::<String>()
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if trimmed.is_empty() {
+        return "descarga.bin".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or(&trimmed);
+    let is_reserved_dos = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved_dos {
+        format!("_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
 pub fn generate_id(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{prefix}_{nanos}")
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{nanos}_{seq}")
 }
 
 fn write_json<T: Serialize>(path: &PathBuf, value: &T) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     let content = serde_json::to_string_pretty(value)?;
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path).or_else(|_| fs::write(path, serde_json::to_string_pretty(value)?))
+    fs::write(&tmp, &content)?;
+    if fs::rename(&tmp, path).is_err() {
+        let res = fs::write(path, &content);
+        let _ = fs::remove_file(&tmp);
+        return res;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1206,13 +1527,14 @@ mod tests {
 
     #[test]
     fn persists_bookmarks_history_notes_and_session() {
-        let dir = std::env::temp_dir().join(format!("ferrum_v3_test_{}", unix_now()));
+        let dir = std::env::temp_dir().join(format!("ferrum_v3_test_{}", generate_id("t")));
         let _ = fs::remove_dir_all(&dir);
 
         {
             let mut store = BrowserStorage::load_from_dir(dir.clone());
             assert!(!store.bookmarks.is_empty());
             assert!(store.toggle_bookmark("Example", "https://example.com/"));
+            assert!(!store.toggle_bookmark("XSS", "javascript:alert(1)"));
             store.record_visit("https://example.com/", "Example Domain");
             store.add_note(
                 "Idea".into(),
@@ -1271,6 +1593,50 @@ mod tests {
             assert!(html.contains("Docs.rs"));
             assert!(html.contains("<H3>Rust</H3>"));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_css_injection_and_private_downloads_and_dos_names() {
+        assert!(is_safe_css_selector("div.ad-banner > [data-ad='1']"));
+        assert!(!is_safe_css_selector(
+            "div } body { background: url(https://evil.test)"
+        ));
+        assert!(!is_safe_css_selector("@import 'https://evil.test/x.css'"));
+
+        assert_eq!(sanitize_download_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_download_filename("invoice.pdf. "), "invoice.pdf");
+        assert_eq!(sanitize_download_filename(".."), "descarga.bin");
+
+        let dir = std::env::temp_dir().join(format!("ferrum_priv_dl_{}", generate_id("t")));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = BrowserStorage::load_from_dir(dir.clone());
+        store.record_download_started(
+            "dl_priv".into(),
+            "https://example.com/secret.pdf".into(),
+            dir.join("secret.pdf"),
+            Some(100),
+            true,
+        );
+        store.save_downloads();
+        let reloaded = BrowserStorage::load_from_dir(dir.clone());
+        assert!(reloaded.downloads.is_empty());
+
+        let mut perms = PermissionSettings::default();
+        assert_eq!(
+            perms.resolve(Some("meet.google.com"), "camera"),
+            PermissionMode::Ask
+        );
+        assert!(perms.set_site_override("meet.google.com", "camera", Some(PermissionMode::Allow)));
+        assert_eq!(
+            perms.resolve(Some("meet.google.com"), "camera"),
+            PermissionMode::Allow
+        );
+        assert_eq!(
+            perms.resolve(Some("other.example"), "camera"),
+            PermissionMode::Ask
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

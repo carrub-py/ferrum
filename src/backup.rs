@@ -7,8 +7,18 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize;
 
 use crate::storage::unix_now;
+
+const LOCAL_SYNC_SECRET_KEYS: &[&str] = &[
+    "gist_token_dpapi",
+    "gist_passphrase_dpapi",
+    "gist_auto_sync",
+    "gist_sync_id",
+    "gist_remote_updated_at",
+    "gist_last_sync",
+];
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BackupBundle {
@@ -52,18 +62,20 @@ pub fn create_encrypted_backup_json(data_dir: &Path, passphrase: &str) -> Result
         vault_enc: fs::read_to_string(data_dir.join("vault.enc")).ok(),
     };
 
-    let plaintext = serde_json::to_vec(&bundle).map_err(|e| format!("Error al empaquetar: {e}"))?;
+    let mut plaintext =
+        serde_json::to_vec(&bundle).map_err(|e| format!("Error al empaquetar: {e}"))?;
 
     let mut salt = [0u8; 16];
     let mut nonce_arr = [0u8; 12];
     getrandom::fill(&mut salt).map_err(|e| format!("Error de entropía: {e}"))?;
     getrandom::fill(&mut nonce_arr).map_err(|e| format!("Error de entropía: {e}"))?;
 
-    let key_bytes = derive_backup_key(passphrase, &salt)?;
+    let mut key_bytes = derive_backup_key(passphrase, &salt)?;
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key_bytes));
-    let ciphertext = cipher
-        .encrypt(&Nonce::from(nonce_arr), plaintext.as_ref())
-        .map_err(|_| "Error cifrando el respaldo.".to_string())?;
+    key_bytes.zeroize();
+    let enc_res = cipher.encrypt(&Nonce::from(nonce_arr), plaintext.as_ref());
+    plaintext.zeroize();
+    let ciphertext = enc_res.map_err(|_| "Error cifrando el respaldo.".to_string())?;
 
     let envelope = EncryptedBackupFile {
         magic: "FERRUM_BACKUP_V1".to_string(),
@@ -118,14 +130,16 @@ pub fn restore_encrypted_backup_json(
         .decode(&env.ciphertext_b64)
         .map_err(|_| "Datos cifrados corruptos.".to_string())?;
 
-    let key_bytes = derive_backup_key(passphrase, &salt)?;
+    let mut key_bytes = derive_backup_key(passphrase, &salt)?;
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key_bytes));
-    let plaintext = cipher
+    key_bytes.zeroize();
+    let mut plaintext = cipher
         .decrypt(&Nonce::from(nonce_arr), ciphertext.as_ref())
         .map_err(|_| "Clave de respaldo incorrecta.".to_string())?;
 
-    let bundle: BackupBundle = serde_json::from_slice(&plaintext)
-        .map_err(|_| "Contenido de respaldo dañado.".to_string())?;
+    let parsed_bundle = serde_json::from_slice::<BackupBundle>(&plaintext);
+    plaintext.zeroize();
+    let bundle = parsed_bundle.map_err(|_| "Contenido de respaldo dañado.".to_string())?;
 
     // Preserve local machine-bound DPAPI Gist token & ID if settings are restored
     let existing_local_sync = fs::read_to_string(data_dir.join("settings.json"))
@@ -177,9 +191,9 @@ fn strip_local_sync_secrets(settings_raw: &str) -> String {
         return settings_raw.to_string();
     };
     if let Some(obj) = val.as_object_mut() {
-        obj.remove("gist_token_dpapi");
-        obj.remove("gist_sync_id");
-        obj.remove("gist_last_sync");
+        for &key in LOCAL_SYNC_SECRET_KEYS {
+            obj.remove(key);
+        }
     }
     serde_json::to_string_pretty(&val).unwrap_or_else(|_| settings_raw.to_string())
 }
@@ -195,7 +209,7 @@ fn merge_local_sync_secrets(
         return incoming_raw.to_string();
     };
     if let Some(obj) = incoming.as_object_mut() {
-        for key in ["gist_token_dpapi", "gist_sync_id", "gist_last_sync"] {
+        for &key in LOCAL_SYNC_SECRET_KEYS {
             if let Some(v) = local_obj.get(key) {
                 obj.insert(key.to_string(), v.clone());
             }

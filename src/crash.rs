@@ -82,19 +82,61 @@ fn prune_old_crash_logs(crashes_dir: &Path) {
     }
 }
 
-/// Marks the browser session as currently active. Returns `true` if a previous run
-/// exited uncleanly (crash or forced kill), enabling safe hibernated recovery.
-pub fn mark_session_running(data_dir: &Path) -> bool {
+/// Marks the primary browser session as currently active. Returns `true` ONLY if a previous
+/// primary process exited uncleanly (its recorded PID is no longer alive), avoiding false
+/// positives when secondary `--new-window` instances are opened.
+pub fn mark_session_running(data_dir: &Path, is_secondary_window: bool) -> bool {
+    if is_secondary_window {
+        return false;
+    }
     let marker = data_dir.join(".running");
-    let crashed_previously = marker.exists();
+    let crashed_previously = if let Ok(raw) = fs::read_to_string(&marker) {
+        let prev_pid = raw
+            .trim()
+            .split(':')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok());
+        match prev_pid {
+            Some(pid) if pid == std::process::id() => true,
+            Some(pid) => !is_pid_running(pid),
+            None => true,
+        }
+    } else {
+        false
+    };
     let _ = fs::create_dir_all(data_dir);
     let _ = fs::write(&marker, format!("{}:{}\n", std::process::id(), unix_now()));
     crashed_previously
 }
 
-/// Clears the active session marker on clean shutdown.
-pub fn clear_session_running(data_dir: &Path) {
+/// Clears the active session marker on clean shutdown of the primary window.
+pub fn clear_session_running(data_dir: &Path, is_secondary_window: bool) {
+    if is_secondary_window {
+        return;
+    }
     let _ = fs::remove_file(data_dir.join(".running"));
+}
+
+#[cfg(target_os = "windows")]
+fn is_pid_running(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(handle);
+        ok
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_pid_running(_pid: u32) -> bool {
+    false
 }
 
 /// Counts stored privacy-safe crash reports in `<data_dir>/crashes/`.
@@ -124,11 +166,14 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        assert!(!mark_session_running(&base));
-        assert!(mark_session_running(&base));
-        clear_session_running(&base);
-        assert!(!mark_session_running(&base));
-        clear_session_running(&base);
+        assert!(!mark_session_running(&base, false));
+        assert!(!mark_session_running(&base, true));
+        assert!(mark_session_running(&base, false));
+        clear_session_running(&base, true);
+        assert!(base.join(".running").exists());
+        clear_session_running(&base, false);
+        assert!(!mark_session_running(&base, false));
+        clear_session_running(&base, false);
 
         let cleaned = sanitize_crash_text("err at https://example.com/a?token=secret#frag ok");
         assert_eq!(cleaned, "err at https://example.com/a ok");

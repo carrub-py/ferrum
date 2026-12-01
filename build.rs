@@ -2,6 +2,36 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+const WINDOWS_APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+"#;
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
 
@@ -16,9 +46,10 @@ fn main() {
     fs::write(&ico_path, &ico_bytes).expect("Failed to write multi-res ICO icon");
 
     #[cfg(target_os = "windows")]
-    {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
-        res.set_icon(ico_path.to_str().unwrap());
+        res.set_icon(ico_path.to_str().expect("Invalid UTF-8 OUT_DIR path"));
+        res.set_manifest(WINDOWS_APP_MANIFEST);
         res.set("ProductName", "Ferrum Browser");
         res.set(
             "FileDescription",
@@ -28,7 +59,8 @@ fn main() {
             "LegalCopyright",
             "Copyright (c) 2026 carrub-py (MIT License)",
         );
-        let _ = res.compile();
+        res.compile()
+            .expect("Failed to compile Windows icon and application manifest");
     }
 
     println!("cargo:rerun-if-changed=build.rs");

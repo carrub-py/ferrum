@@ -199,6 +199,8 @@ pub fn push_encrypted_gist(
 
     let raw = resp
         .body_mut()
+        .with_config()
+        .limit(25 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| format!("Error leyendo respuesta de GitHub: {e}"))?;
     let parsed: GistResponse = serde_json::from_str(&raw)
@@ -249,6 +251,8 @@ pub fn pull_encrypted_gist(
 
     let raw = resp
         .body_mut()
+        .with_config()
+        .limit(25 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| format!("Error leyendo Gist: {e}"))?;
     let parsed: GistResponse =

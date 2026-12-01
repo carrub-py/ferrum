@@ -31,16 +31,20 @@ pub fn evaluate_omnibox_calc(raw: &str) -> Option<CalcResult> {
         return None;
     }
 
-    // Avoid hijacking domains, paths, or IPv4 addresses like 127.0.0.1
+    // Avoid hijacking domains, paths, ISO dates (2026-11-30), or IPv4 addresses like 127.0.0.1
     if !explicit {
-        if expr.contains("://") || expr.split('.').count() > 2 {
+        if expr.contains("://") || expr.split('.').count() > 2 || looks_like_iso_date(expr) {
             return None;
         }
+        let lower_expr = expr.to_ascii_lowercase();
         let has_op = expr
             .chars()
-            .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | '('))
-            || expr.starts_with("sqrt")
-            || expr.starts_with("abs");
+            .any(|c| matches!(c, '+' | '-' | '*' | '/' | '×' | '÷' | '^' | '%' | '('))
+            || [
+                "sqrt", "abs", "sin", "cos", "tan", "ln", "log", "round", "floor", "ceil",
+            ]
+            .iter()
+            .any(|fn_name| lower_expr.starts_with(fn_name));
         if !has_op {
             return None;
         }
@@ -341,16 +345,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_term(&mut self) -> Option<f64> {
-        let mut lhs = self.parse_power()?;
+        let mut lhs = self.parse_unary()?;
         while let Some(tok) = self.peek() {
             match tok {
                 Token::Star => {
                     self.pos += 1;
-                    lhs *= self.parse_power()?;
+                    lhs *= self.parse_unary()?;
                 }
                 Token::Slash => {
                     self.pos += 1;
-                    let rhs = self.parse_power()?;
+                    let rhs = self.parse_unary()?;
                     if rhs == 0.0 {
                         return None;
                     }
@@ -358,7 +362,7 @@ impl<'a> Parser<'a> {
                 }
                 Token::Percent => {
                     self.pos += 1;
-                    let rhs = self.parse_power()?;
+                    let rhs = self.parse_unary()?;
                     if rhs == 0.0 {
                         return None;
                     }
@@ -371,10 +375,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_power(&mut self) -> Option<f64> {
-        let base = self.parse_unary()?;
+        let base = self.parse_primary()?;
         if matches!(self.peek(), Some(Token::Caret)) {
             self.pos += 1;
-            let exp = self.parse_power()?;
+            let exp = self.parse_unary()?;
             return Some(base.powf(exp));
         }
         Some(base)
@@ -390,7 +394,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.parse_unary()
             }
-            _ => self.parse_primary(),
+            _ => self.parse_power(),
         }
     }
 
@@ -454,6 +458,17 @@ fn format_number(val: f64) -> String {
     }
 }
 
+fn looks_like_iso_date(expr: &str) -> bool {
+    let parts: Vec<&str> = expr.split('-').collect();
+    parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() <= 2
+        && parts[2].len() <= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,11 +481,14 @@ mod tests {
             "20"
         );
         assert_eq!(evaluate_omnibox_calc("sqrt(144)").unwrap().copy_value, "12");
+        assert_eq!(evaluate_omnibox_calc("round(3.7)").unwrap().copy_value, "4");
+        assert_eq!(evaluate_omnibox_calc("-2^2").unwrap().copy_value, "-4");
         assert_eq!(evaluate_omnibox_calc("2^10").unwrap().copy_value, "1024");
         assert_eq!(
             evaluate_omnibox_calc("15% de 240").unwrap().copy_value,
             "36"
         );
+        assert!(evaluate_omnibox_calc("2026-11-30").is_none());
     }
 
     #[test]

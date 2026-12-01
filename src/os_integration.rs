@@ -226,8 +226,9 @@ pub fn create_pwa_desktop_shortcut(title: &str, url: &str) -> Result<String, Str
         } else {
             safe_name
         };
-        let safe_url = url.replace('"', "");
-        let args = format!("--app=\"{safe_url}\" --app-title=\"{app_name}\"");
+        let safe_url = url.replace('"', "").trim_end_matches('\\').to_string();
+        let clean_app = app_name.trim_end_matches('\\');
+        let args = format!("--app=\"{safe_url}\" --app-title=\"{clean_app}\"");
         let desc = format!("{app_name} (Ferrum Web App)");
 
         let desktop = known_folder_path(true)?;
@@ -298,7 +299,7 @@ pub fn sample_browser_memory() -> MemoryStats {
     #[cfg(target_os = "windows")]
     {
         use std::collections::{HashMap, HashSet};
-        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
         use windows::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
@@ -307,11 +308,30 @@ pub fn sample_browser_memory() -> MemoryStats {
             GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
         };
         use windows::Win32::System::Threading::{
-            GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+            GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let filetime_u64 = |ft: FILETIME| -> u64 {
+            ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
         };
 
         unsafe {
             let self_pid = GetCurrentProcessId();
+            let self_created = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, self_pid)
+                .ok()
+                .map(|h| {
+                    let (mut c, mut e, mut k, mut u) = (
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                    );
+                    let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
+                    let _ = CloseHandle(h);
+                    if ok { filetime_u64(c) } else { 0 }
+                })
+                .unwrap_or(0);
+
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
                 return MemoryStats::default();
             };
@@ -348,14 +368,25 @@ pub fn sample_browser_memory() -> MemoryStats {
                 }
             }
 
-            let read_ws_bytes = |pid: u32| -> u64 {
-                let Ok(handle) = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                    false,
-                    pid,
-                ) else {
+            let read_ws_bytes = |pid: u32, verify_child_time: bool| -> u64 {
+                // Request only PROCESS_QUERY_LIMITED_INFORMATION so sandboxed AppContainer WebView2 renderers succeed!
+                let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                     return 0;
                 };
+                if verify_child_time && self_created > 0 {
+                    let (mut c, mut e, mut k, mut u) = (
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                        FILETIME::default(),
+                    );
+                    if GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u).is_ok()
+                        && filetime_u64(c) + 10_000_000 < self_created
+                    {
+                        let _ = CloseHandle(handle);
+                        return 0;
+                    }
+                }
                 let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
                     cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
                     ..Default::default()
@@ -381,11 +412,11 @@ pub fn sample_browser_memory() -> MemoryStats {
                 bytes
             };
 
-            let main_bytes = read_ws_bytes(self_pid);
+            let main_bytes = read_ws_bytes(self_pid, false);
             let mut child_bytes = 0u64;
             for &pid in &visited {
                 if pid != self_pid {
-                    child_bytes = child_bytes.saturating_add(read_ws_bytes(pid));
+                    child_bytes = child_bytes.saturating_add(read_ws_bytes(pid, true));
                 }
             }
 
@@ -413,6 +444,48 @@ pub fn backups_dir() -> PathBuf {
         .join("Ferrum Respaldos");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Reveals and selects a file inside Windows Explorer using native Shell PIDLs
+/// (`ILCreateFromPathW` + `SHOpenFolderAndSelectItems`), avoiding `explorer.exe /select,...`
+/// argument-quoting bugs on paths containing spaces, parentheses `(1)`, or commas.
+pub fn reveal_file_in_explorer(path: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        use windows_core::{HSTRING, PCWSTR};
+
+        let p = std::path::Path::new(path);
+        let target = std::fs::canonicalize(p)
+            .map(|abs| {
+                let s = abs.to_string_lossy().into_owned();
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+            })
+            .unwrap_or_else(|_| path.to_string());
+        let wide = HSTRING::from(target.as_str());
+        unsafe {
+            let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let pidl = ILCreateFromPathW(PCWSTR::from_raw(wide.as_ptr()));
+            if !pidl.is_null() {
+                let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+                ILFree(Some(pidl as *const _));
+            } else if let Some(parent) = p.parent() {
+                crate::webview_hooks::open_file_native(&parent.to_string_lossy());
+            }
+            if init_hr.is_ok() {
+                CoUninitialize();
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            let _ = Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

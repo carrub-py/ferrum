@@ -316,8 +316,13 @@
       const b = document.createElement('button');
       b.className = 'ws-chip' + (w.id === s.active_workspace_id ? ' active' : '');
       b.title = w.name + (w.isolated_container ? ' (Contenedor aislado)' : '');
-      b.innerHTML = `<span class="ws-dot" style="background:${w.accent}"></span><span class="ws-txt"></span>`;
-      b.querySelector('.ws-txt').textContent = w.name;
+      const dot = document.createElement('span');
+      dot.className = 'ws-dot';
+      dot.style.background = w.accent || '#a1a1aa';
+      const txt = document.createElement('span');
+      txt.className = 'ws-txt';
+      txt.textContent = w.name;
+      b.append(dot, txt);
       b.onclick = () => send({ cmd: 'switch_workspace', id: w.id });
       wsStrip.appendChild(b);
     }
@@ -339,7 +344,24 @@
         + (tab.is_hibernated ? ' hibernated' : '');
       el.title = tab.title + (tab.is_hibernated ? ' (Hibernada)' : '');
       el.appendChild(makeIcon(tab));
+      if (tab.is_playing_audio || tab.is_muted) {
+        const aud = document.createElement('button');
+        aud.className = 'vaudio' + (tab.is_muted ? ' muted' : '');
+        aud.style.cssText = 'position:absolute;right:2px;bottom:2px;width:14px;height:14px;background:rgba(8,8,12,0.9);border-radius:99px;';
+        aud.innerHTML = tab.is_muted ? SVG_MUTE : SVG_VOL;
+        aud.onclick = (e) => { e.stopPropagation(); send({ cmd: 'toggle_mute_tab', id: tab.id }); };
+        el.appendChild(aud);
+      }
+      el.draggable = true;
+      el.ondragstart = () => { draggedTabId = tab.id; };
+      el.ondragover = (e) => { e.preventDefault(); };
+      el.ondrop = (e) => {
+        e.preventDefault();
+        if (draggedTabId && draggedTabId !== tab.id) send({ cmd: 'reorder_tab', from_id: draggedTabId, to_id: tab.id });
+        draggedTabId = null;
+      };
       el.onclick = () => send({ cmd: 'switch_tab', id: tab.id });
+      el.onauxclick = (e) => { if (e.button === 1) { e.preventDefault(); send({ cmd: 'close_tab', id: tab.id }); } };
       el.oncontextmenu = (e) => { e.preventDefault(); send({ cmd: 'open_tab_context', id: tab.id }); };
       pinGrid.appendChild(el);
     }
@@ -423,11 +445,19 @@
         const members = regular.filter(t => t.group_id === grp.id);
         const hdr = document.createElement('div');
         hdr.className = 'vgrp-hdr';
-        hdr.title = `${grp.name} (${members.length}) · Clic para ${grp.collapsed ? 'expandir' : 'colapsar'} · Clic derecho para desagrupar`;
-        hdr.innerHTML = `<span class="vgrp-dot" style="background:${grp.color}"></span><span class="vgrp-name"></span><span class="vgrp-cnt">${grp.collapsed ? members.length + ' ▸' : '▾'}</span>`;
-        hdr.querySelector('.vgrp-name').textContent = grp.name;
+        hdr.title = `${grp.name} (${members.length}) · Clic para ${grp.collapsed ? 'expandir' : 'colapsar'} · Clic derecho para opciones`;
+        const gdot = document.createElement('span');
+        gdot.className = 'vgrp-dot';
+        gdot.style.background = grp.color || '#64d2ff';
+        const gnm = document.createElement('span');
+        gnm.className = 'vgrp-name';
+        gnm.textContent = grp.name;
+        const gcnt = document.createElement('span');
+        gcnt.className = 'vgrp-cnt';
+        gcnt.textContent = grp.collapsed ? members.length + ' ▸' : '▾';
+        hdr.append(gdot, gnm, gcnt);
         hdr.onclick = () => send({ cmd: 'toggle_tab_group_collapse', group_id: grp.id });
-        hdr.oncontextmenu = (e) => { e.preventDefault(); send({ cmd: 'ungroup_tab_group', group_id: grp.id }); };
+        hdr.oncontextmenu = (e) => { e.preventDefault(); send({ cmd: 'open_tab_context', id: members[0]?.id ?? null }); };
         hdr.ondragover = (e) => { e.preventDefault(); hdr.classList.add('drag-over'); };
         hdr.ondragleave = () => hdr.classList.remove('drag-over');
         hdr.ondrop = (e) => {

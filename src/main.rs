@@ -22,7 +22,7 @@ mod webview_hooks;
 use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
+use tao::event::{ElementState, Event, MouseButton, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, Theme as WindowTheme, WindowBuilder};
 
@@ -136,6 +136,7 @@ fn main() -> wry::Result<()> {
         AppLaunchMode::Normal {
             profile_id,
             restore_session: !smoke_test && !stress_test && !new_window,
+            is_secondary_window: new_window,
             cli_urls,
             smoke_test,
             ephemeral_test: smoke_test || stress_test,
@@ -272,6 +273,21 @@ fn main() -> wry::Result<()> {
                 ..
             } => {
                 app.handle_window_focused();
+            }
+            Event::WindowEvent {
+                event:
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        button: MouseButton::Other(btn),
+                        ..
+                    },
+                ..
+            } => {
+                if btn == 1 {
+                    app.handle_event(BrowserEvent::Shortcut(ShortcutAction::GoBack));
+                } else if btn == 2 {
+                    app.handle_event(BrowserEvent::Shortcut(ShortcutAction::GoForward));
+                }
             }
             Event::UserEvent(BrowserEvent::RequestExit) => {
                 if stress_test {

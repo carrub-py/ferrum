@@ -75,32 +75,22 @@ impl BrowserApp {
         let initial_host = extract_host(&display_url);
         let bounds = self.primary_content_bounds();
 
-        let is_isolated_ws = !is_private
-            && self
-                .storage
-                .settings
-                .workspaces
-                .iter()
-                .any(|w| w.id == workspace_id && w.isolated_container);
+        let is_isolated_ws = !is_private && self.is_workspace_isolated(&workspace_id);
 
-        // 0 ms Instant New Tab: claim our pre-warmed hidden Spare WebView whenever eligible!
-        let (webview, host_cell, used_spare) =
-            if initial_url == INTERNAL_NEWTAB_URL && !is_private && !is_isolated_ws {
-                if let Some(spare) = self.spare_tab.take() {
-                    spare.tab_id_cell.store(tab_id, Ordering::Relaxed);
-                    (spare.webview, spare.host_cell, true)
-                } else {
-                    let hc = Arc::new(RwLock::new(initial_host.clone()));
-                    let wv = self.build_tab_webview(
-                        Arc::new(AtomicU64::new(tab_id)),
-                        initial_url,
-                        is_private,
-                        &workspace_id,
-                        hc.clone(),
-                        bounds,
-                    )?;
-                    (wv, hc, false)
-                }
+        // 0 ms Instant New Tab: claim our pre-warmed hidden Spare WebView whenever workspace & isolation match!
+        let can_use_spare = initial_url == INTERNAL_NEWTAB_URL
+            && !is_private
+            && self
+                .spare_tab
+                .as_ref()
+                .map(|s| s.workspace_id == workspace_id && s.isolated == is_isolated_ws)
+                .unwrap_or(false);
+
+        let (webview, host_cell, used_spare) = if can_use_spare {
+            if let Some(spare) = self.spare_tab.take() {
+                spare.tab_id_cell.store(tab_id, Ordering::Relaxed);
+                self.hydrate_newtab_webview(&spare.webview, false);
+                (spare.webview, spare.host_cell, true)
             } else {
                 let hc = Arc::new(RwLock::new(initial_host.clone()));
                 let wv = self.build_tab_webview(
@@ -112,7 +102,19 @@ impl BrowserApp {
                     bounds,
                 )?;
                 (wv, hc, false)
-            };
+            }
+        } else {
+            let hc = Arc::new(RwLock::new(initial_host.clone()));
+            let wv = self.build_tab_webview(
+                Arc::new(AtomicU64::new(tab_id)),
+                initial_url,
+                is_private,
+                &workspace_id,
+                hc.clone(),
+                bounds,
+            )?;
+            (wv, hc, false)
+        };
 
         let initial_title = if is_internal_url(&display_url) {
             if is_private {
@@ -179,10 +181,13 @@ impl BrowserApp {
         let proxy_ipc = self.proxy.clone();
         let tid_title = tab_id_cell.clone();
         let tid_load = tab_id_cell.clone();
+        let tid_ipc = tab_id_cell.clone();
         let host_cell_nav = host_cell.clone();
+        let host_cell_perm = host_cell.clone();
         let newtab_snap = self.newtab_snapshot.clone();
         let perms_ref = self.permissions.clone();
-        let nonce_ref = self.bridge_nonce.clone();
+        let tab_nonce = generate_bridge_nonce();
+        let init_script = build_page_init_script(&tab_nonce);
 
         // Always create WebViews hidden & unfocused so WebView2 initializes completely off-screen
         let builder = WebViewBuilder::new()
@@ -195,15 +200,25 @@ impl BrowserApp {
             .with_clipboard(true)
             .with_hotkeys_zoom(true)
             .with_back_forward_navigation_gestures(true)
-            .with_initialization_script(&self.page_init_script)
+            .with_initialization_script(&init_script)
             .with_permission_handler(move |kind| {
+                let cur_host = host_cell_perm.read().ok().and_then(|g| g.clone());
                 let policy = perms_ref.read().ok();
                 let mode = match (&policy, kind) {
-                    (Some(p), PermissionKind::Notifications) => p.notifications,
-                    (Some(p), PermissionKind::Geolocation) => p.geolocation,
-                    (Some(p), PermissionKind::Camera | PermissionKind::Microphone) => p.camera_mic,
-                    (Some(p), PermissionKind::Sensors) => p.sensors,
-                    (Some(p), PermissionKind::ClipboardRead) => p.clipboard,
+                    (Some(p), PermissionKind::Notifications) => {
+                        p.resolve(cur_host.as_deref(), "notifications")
+                    }
+                    (Some(p), PermissionKind::Geolocation) => {
+                        p.resolve(cur_host.as_deref(), "geolocation")
+                    }
+                    (Some(p), PermissionKind::Camera) => p.resolve(cur_host.as_deref(), "camera"),
+                    (Some(p), PermissionKind::Microphone) => {
+                        p.resolve(cur_host.as_deref(), "microphone")
+                    }
+                    (Some(p), PermissionKind::Sensors) => p.resolve(cur_host.as_deref(), "sensors"),
+                    (Some(p), PermissionKind::ClipboardRead) => {
+                        p.resolve(cur_host.as_deref(), "clipboard")
+                    }
                     (_, PermissionKind::Autoplay) => PermissionMode::Allow,
                     _ => PermissionMode::Ask,
                 };
@@ -214,7 +229,7 @@ impl BrowserApp {
                 }
             })
             .with_custom_protocol(INTERNAL_PROTOCOL.into(), move |_id, _req| {
-                let data_json = newtab_snap
+                let raw_json = newtab_snap
                     .read()
                     .ok()
                     .map(|d| {
@@ -223,7 +238,8 @@ impl BrowserApp {
                         serde_json::to_string(&cloned).unwrap_or_else(|_| "{}".to_string())
                     })
                     .unwrap_or_else(|| "{}".to_string());
-                let html = NEWTAB_HTML.replace("__FERRUM_NEWTAB_DATA__", &data_json);
+                let safe_json = escape_json_for_html_script(&raw_json);
+                let html = NEWTAB_HTML.replace("__FERRUM_NEWTAB_DATA__", &safe_json);
                 Response::builder()
                     .header("Content-Type", "text/html; charset=utf-8")
                     .header("Cache-Control", "no-store")
@@ -265,33 +281,31 @@ impl BrowserApp {
                     }
                 } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(req.body())
                     && val.get("__ferrum_bridge_nonce").and_then(|v| v.as_str())
-                        == Some(nonce_ref.as_str())
+                        == Some(tab_nonce.as_str())
                 {
-                    // Authenticated nonce-guarded internal page bridge (Element Picker + Login Capture only)
+                    let tab_id = tid_ipc.load(Ordering::Relaxed);
+                    if tab_id == 0 {
+                        return;
+                    }
+                    // Authenticated per-tab nonce bridge — host is ALWAYS derived on Rust side from tab_id!
                     match val.get("kind").and_then(|v| v.as_str()) {
                         Some("element_picked") => {
-                            if let (Some(host), Some(selector)) = (
-                                val.get("host").and_then(|v| v.as_str()),
-                                val.get("selector").and_then(|v| v.as_str()),
-                            ) {
+                            if let Some(selector) = val.get("selector").and_then(|v| v.as_str()) {
                                 let _ = proxy_ipc.send_event(BrowserEvent::ElementPicked {
-                                    host: host.to_string(),
+                                    tab_id,
                                     selector: selector.to_string(),
                                 });
                             }
                         }
                         Some("login_detected") => {
-                            if let (Some(host), Some(password)) = (
-                                val.get("host").and_then(|v| v.as_str()),
-                                val.get("password").and_then(|v| v.as_str()),
-                            ) {
+                            if let Some(password) = val.get("password").and_then(|v| v.as_str()) {
                                 let username = val
                                     .get("username")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
                                 let _ = proxy_ipc.send_event(BrowserEvent::LoginDetected {
-                                    host: host.to_string(),
+                                    tab_id,
                                     username,
                                     password: password.to_string(),
                                 });
@@ -319,13 +333,7 @@ impl BrowserApp {
                 .with_default_context_menus(true)
                 .with_scroll_bar_style(ScrollBarStyle::FluentOverlay);
 
-            let is_isolated_ws = !is_private
-                && self
-                    .storage
-                    .settings
-                    .workspaces
-                    .iter()
-                    .any(|w| w.id == workspace_id && w.isolated_container);
+            let is_isolated_ws = !is_private && self.is_workspace_isolated(workspace_id);
             if is_isolated_ws {
                 b = b.with_profile_name(workspace_profile_name(workspace_id));
             }
@@ -339,6 +347,7 @@ impl BrowserApp {
             tab_id_cell,
             host_cell,
             self.adblock.clone(),
+            self.permissions.clone(),
             self.download_ops.clone(),
             self.proxy.clone(),
         );
@@ -437,11 +446,11 @@ impl BrowserApp {
     }
 
     pub(super) fn switch_tab(&mut self, id: u64) {
-        let Some((ws_id, grp_id)) = self
+        let Some((ws_id, grp_id, new_url)) = self
             .tabs
             .iter()
             .find(|t| t.id == id)
-            .map(|t| (t.workspace_id.clone(), t.group_id.clone()))
+            .map(|t| (t.workspace_id.clone(), t.group_id.clone(), t.url.clone()))
         else {
             return;
         };
@@ -455,13 +464,25 @@ impl BrowserApp {
 
         self.close_overlay();
 
+        let prev_active_id = self.active_tab_id;
         let now = Instant::now();
-        if let Some(prev) = self.tabs.iter_mut().find(|t| t.id == self.active_tab_id) {
+        if let Some(prev) = self.tabs.iter_mut().find(|t| t.id == prev_active_id) {
             prev.last_active = now;
+            if self.find.open
+                && prev_active_id != id
+                && let Some(wv) = &prev.webview
+            {
+                let _ =
+                    wv.evaluate_script("window.__ferrumFindClear && window.__ferrumFindClear();");
+            }
         }
 
-        if self.split_tab_id == Some(id) {
-            self.split_tab_id = Some(self.active_tab_id);
+        if self.split_tab_id == Some(id) && prev_active_id != id {
+            if self.tabs.iter().any(|t| t.id == prev_active_id) {
+                self.split_tab_id = Some(prev_active_id);
+            } else {
+                self.split_tab_id = None;
+            }
         }
         self.active_tab_id = id;
         self.active_workspace_id = ws_id;
@@ -470,6 +491,17 @@ impl BrowserApp {
         self.ensure_tab_awake(id);
         if let Some(cur) = self.tabs.iter_mut().find(|t| t.id == id) {
             cur.last_active = now;
+        }
+
+        if self.find.open && prev_active_id != id {
+            if !self.find.query.is_empty() && !is_internal_url(&new_url) {
+                let q = self.find.query.clone();
+                let cs = self.find.case_sensitive;
+                self.run_find(q, cs, 0);
+            } else {
+                self.find.current = 0;
+                self.find.total = 0;
+            }
         }
 
         self.relayout();
@@ -497,8 +529,20 @@ impl BrowserApp {
         if let Ok(mut engine) = self.adblock.write() {
             engine.remove_tab_stats(id);
         }
-        if self.split_tab_id == Some(id) {
-            self.split_tab_id = None;
+
+        let promoted_split = if self.active_tab_id == id {
+            self.split_tab_id.take()
+        } else {
+            if self.split_tab_id == Some(id) {
+                self.split_tab_id = None;
+            }
+            None
+        };
+        if self.fullscreen_tab_id == Some(id) {
+            self.fullscreen_tab_id = None;
+            if self.is_fullscreen {
+                self.set_fullscreen(false);
+            }
         }
         if self.context_tab_id == Some(id) {
             self.context_tab_id = None;
@@ -510,15 +554,27 @@ impl BrowserApp {
 
         // 1. FIRST reveal replacement/next tab BEFORE hiding & destroying the closed WebView
         if self.tabs.is_empty() {
+            self.active_tab_id = 0;
             let _ = self.create_tab(INTERNAL_NEWTAB_URL, true, false);
         } else if self.active_tab_id == id {
-            let ws_next = self
-                .tabs
-                .iter()
-                .find(|t| t.workspace_id == self.active_workspace_id)
-                .map(|t| t.id)
+            let next_id = promoted_split
+                .filter(|sid| self.tabs.iter().any(|t| t.id == *sid))
+                .or_else(|| {
+                    self.tabs[pos.min(self.tabs.len())..]
+                        .iter()
+                        .find(|t| t.workspace_id == self.active_workspace_id)
+                        .map(|t| t.id)
+                })
+                .or_else(|| {
+                    self.tabs[..pos.min(self.tabs.len())]
+                        .iter()
+                        .rev()
+                        .find(|t| t.workspace_id == self.active_workspace_id)
+                        .map(|t| t.id)
+                })
                 .unwrap_or_else(|| self.tabs[pos.min(self.tabs.len() - 1)].id);
-            self.switch_tab(ws_next);
+            self.active_tab_id = next_id;
+            self.switch_tab(next_id);
         } else {
             self.relayout();
             self.mark_session_dirty();
@@ -532,17 +588,55 @@ impl BrowserApp {
     }
 
     pub(super) fn close_other_tabs(&mut self, keep_id: u64) {
-        let ids_to_close: Vec<u64> = self
-            .tabs
-            .iter()
-            .filter(|t| t.id != keep_id && !t.pinned && t.workspace_id == self.active_workspace_id)
-            .map(|t| t.id)
-            .collect();
         self.context_tab_id = None;
-        for id in ids_to_close {
-            self.close_tab(id);
+        let ws_id = self.active_workspace_id.clone();
+        let mut to_destroy = Vec::new();
+        let mut i = 0;
+        while i < self.tabs.len() {
+            let close_this = self.tabs[i].id != keep_id
+                && !self.tabs[i].pinned
+                && self.tabs[i].workspace_id == ws_id;
+            if close_this {
+                let removed = self.tabs.remove(i);
+                if !removed.is_private && !is_internal_url(&removed.url) {
+                    self.closed_tabs.push(ClosedTabInfo {
+                        title: removed.title,
+                        url: removed.url,
+                        closed_at: unix_now(),
+                    });
+                    if self.closed_tabs.len() > 25 {
+                        self.closed_tabs.remove(0);
+                    }
+                }
+                if let Ok(mut engine) = self.adblock.write() {
+                    engine.remove_tab_stats(removed.id);
+                }
+                if self.split_tab_id == Some(removed.id) {
+                    self.split_tab_id = None;
+                }
+                if self.fullscreen_tab_id == Some(removed.id) {
+                    self.fullscreen_tab_id = None;
+                }
+                if let Some(wv) = removed.webview {
+                    to_destroy.push(wv);
+                }
+            } else {
+                i += 1;
+            }
         }
-        self.switch_tab(keep_id);
+        if self.audio_hub_open && !self.any_audio_tab() {
+            self.audio_hub_open = false;
+        }
+        self.prune_empty_tab_groups();
+        if self.tabs.iter().any(|t| t.id == keep_id) {
+            self.switch_tab(keep_id);
+        } else if self.tabs.is_empty() {
+            self.active_tab_id = 0;
+            let _ = self.create_tab(INTERNAL_NEWTAB_URL, true, false);
+        }
+        for wv in to_destroy {
+            webview_hooks::destroy_webview_smooth(wv);
+        }
     }
 
     pub(super) fn duplicate_tab(&mut self, id: u64) {
@@ -599,11 +693,20 @@ impl BrowserApp {
         } else if self.split_tab_id.is_some() {
             self.split_tab_id = None;
         } else {
+            let active_priv = self.active_tab().map(|t| t.is_private).unwrap_or(false);
             let candidate = self
                 .tabs
                 .iter()
-                .find(|t| t.id != self.active_tab_id && t.workspace_id == self.active_workspace_id)
-                .or_else(|| self.tabs.iter().find(|t| t.id != self.active_tab_id))
+                .find(|t| {
+                    t.id != self.active_tab_id
+                        && t.workspace_id == self.active_workspace_id
+                        && t.is_private == active_priv
+                })
+                .or_else(|| {
+                    self.tabs.iter().find(|t| {
+                        t.id != self.active_tab_id && t.workspace_id == self.active_workspace_id
+                    })
+                })
                 .map(|t| t.id);
 
             let second_id = match candidate {
@@ -611,7 +714,7 @@ impl BrowserApp {
                     self.ensure_tab_awake(id);
                     id
                 }
-                None => match self.create_tab(INTERNAL_NEWTAB_URL, false, false) {
+                None => match self.create_tab(INTERNAL_NEWTAB_URL, false, active_priv) {
                     Ok(id) => id,
                     Err(_) => return,
                 },
@@ -719,11 +822,7 @@ impl BrowserApp {
         } else {
             name.trim().chars().take(28).collect()
         };
-        let clean_color = if color.trim().is_empty() {
-            "#64d2ff".to_string()
-        } else {
-            color.trim().to_string()
-        };
+        let clean_color = sanitize_hex_color(&color, "#64d2ff");
         let gid = generate_id("grp");
         self.tab_groups.push(TabGroup {
             id: gid.clone(),
@@ -779,7 +878,7 @@ impl BrowserApp {
             if let Some(c) = color
                 && !c.trim().is_empty()
             {
-                g.color = c.trim().to_string();
+                g.color = sanitize_hex_color(&c, &g.color);
             }
             self.mark_session_dirty();
             self.ui_dirty = true;
@@ -799,16 +898,74 @@ impl BrowserApp {
     }
 
     pub(super) fn close_tab_group(&mut self, group_id: &str) {
-        let ids: Vec<u64> = self
-            .tabs
-            .iter()
-            .filter(|t| t.group_id.as_deref() == Some(group_id))
-            .map(|t| t.id)
-            .collect();
         self.tab_groups.retain(|g| g.id != group_id);
         self.context_tab_id = None;
-        for id in ids {
-            self.close_tab(id);
+
+        let mut to_destroy = Vec::new();
+        let mut active_was_closed = false;
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if self.tabs[i].group_id.as_deref() == Some(group_id) {
+                let removed = self.tabs.remove(i);
+                if removed.id == self.active_tab_id {
+                    active_was_closed = true;
+                }
+                if self.split_tab_id == Some(removed.id) {
+                    self.split_tab_id = None;
+                }
+                if self.fullscreen_tab_id == Some(removed.id) {
+                    self.fullscreen_tab_id = None;
+                }
+                if !removed.is_private && !is_internal_url(&removed.url) {
+                    self.closed_tabs.push(ClosedTabInfo {
+                        title: removed.title,
+                        url: removed.url,
+                        closed_at: unix_now(),
+                    });
+                    if self.closed_tabs.len() > 25 {
+                        self.closed_tabs.remove(0);
+                    }
+                }
+                if let Ok(mut engine) = self.adblock.write() {
+                    engine.remove_tab_stats(removed.id);
+                }
+                if let Some(wv) = removed.webview {
+                    to_destroy.push(wv);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if self.audio_hub_open && !self.any_audio_tab() {
+            self.audio_hub_open = false;
+        }
+        self.prune_empty_tab_groups();
+
+        if self.tabs.is_empty() {
+            self.active_tab_id = 0;
+            let _ = self.create_tab(INTERNAL_NEWTAB_URL, true, false);
+        } else if active_was_closed {
+            let next_id = self
+                .split_tab_id
+                .take()
+                .filter(|sid| self.tabs.iter().any(|t| t.id == *sid))
+                .or_else(|| {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.workspace_id == self.active_workspace_id)
+                        .map(|t| t.id)
+                })
+                .unwrap_or_else(|| self.tabs[0].id);
+            self.active_tab_id = next_id;
+            self.switch_tab(next_id);
+        } else {
+            self.relayout();
+            self.mark_session_dirty();
+            self.ui_dirty = true;
+        }
+
+        for wv in to_destroy {
+            webview_hooks::destroy_webview_smooth(wv);
         }
     }
 

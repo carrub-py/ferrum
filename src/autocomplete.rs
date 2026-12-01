@@ -48,7 +48,7 @@ pub fn build_suggestions(
 
     // Scoped filter prefixes: `@tabs`, `@bm`, `@hist`
     let (scope, filter_q) = parse_scope(q);
-    let ql = filter_q.to_ascii_lowercase();
+    let ql = filter_q.to_lowercase();
     let mut results = Vec::with_capacity(9);
     let mut seen_urls = HashSet::new();
 
@@ -111,8 +111,8 @@ pub fn build_suggestions(
             if tab.is_internal && scope.is_none() {
                 continue;
             }
-            let t_low = tab.title.to_ascii_lowercase();
-            let u_low = tab.display_url.to_ascii_lowercase();
+            let t_low = tab.title.to_lowercase();
+            let u_low = tab.display_url.to_lowercase();
             if ql.is_empty() || t_low.contains(&ql) || u_low.contains(&ql) {
                 seen_urls.insert(norm_key(&tab.display_url));
                 results.push(OmniboxSuggestion {
@@ -154,8 +154,8 @@ pub fn build_suggestions(
                 continue;
             }
             if ql.is_empty()
-                || bm.title.to_ascii_lowercase().contains(&ql)
-                || bm.url.to_ascii_lowercase().contains(&ql)
+                || bm.title.to_lowercase().contains(&ql)
+                || bm.url.to_lowercase().contains(&ql)
             {
                 seen_urls.insert(key);
                 results.push(OmniboxSuggestion {
@@ -182,8 +182,8 @@ pub fn build_suggestions(
                 !is_internal_url(&h.url)
                     && !seen_urls.contains(&norm_key(&h.url))
                     && (ql.is_empty()
-                        || h.title.to_ascii_lowercase().contains(&ql)
-                        || h.url.to_ascii_lowercase().contains(&ql))
+                        || h.title.to_lowercase().contains(&ql)
+                        || h.url.to_lowercase().contains(&ql))
             })
             .collect();
         hist_matches.sort_by(|a, b| {
@@ -318,7 +318,10 @@ pub fn fetch_web_suggestions(query: &str) -> Vec<String> {
     let agent: ureq::Agent = config.into();
     let Ok(mut resp) = agent
         .get(&url)
-        .header("User-Agent", "FerrumBrowser/0.6")
+        .header(
+            "User-Agent",
+            concat!("FerrumBrowser/", env!("CARGO_PKG_VERSION")),
+        )
         .call()
     else {
         return Vec::new();

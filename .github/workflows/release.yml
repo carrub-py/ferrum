@@ -24,16 +24,23 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify formatting, lints, and tests
+      - name: Verify formatting, lints, tag version, and tests
         shell: pwsh
         run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $tagVer = "${{ github.ref_name }}".TrimStart('v')
+            $cargoVer = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            if ($tagVer -ne $cargoVer) {
+              throw "Tag version ($tagVer) does not match Cargo.toml version ($cargoVer)"
+            }
+          }
           cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
       - name: Build optimized Windows release binary
         shell: pwsh
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Package portable ZIP, Windows Installer (Inno Setup), and SHA256SUMS.txt
         shell: pwsh
@@ -88,6 +95,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/ferrum-browser.exe
             dist/ferrum-browser-windows-x64.zip

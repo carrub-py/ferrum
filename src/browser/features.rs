@@ -35,8 +35,9 @@ impl BrowserApp {
             info.version
         ));
         let proxy = self.proxy.clone();
+        let profile_id = self.profile_id.clone();
         std::thread::spawn(move || {
-            let result = download_verify_and_install(&info);
+            let result = download_verify_and_install(&info, &profile_id);
             let _ = proxy.send_event(BrowserEvent::UpdateInstallFinished(result));
         });
     }
@@ -55,9 +56,18 @@ impl BrowserApp {
     }
 
     pub(super) fn quick_autofill(&mut self) {
-        let Some(host) = self.active_tab().and_then(|t| extract_host(&t.url)) else {
+        let Some((url, host)) = self
+            .active_tab()
+            .and_then(|t| extract_host(&t.url).map(|h| (t.url.clone(), h)))
+        else {
             return;
         };
+        if !is_secure_autofill_url(&url) {
+            self.show_toast(
+                "Por seguridad, Ferrum no autocompleta contraseñas en sitios HTTP sin cifrar",
+            );
+            return;
+        }
         if !self.vault.is_unlocked() {
             self.open_panel_to(PanelTab::Vault);
             self.show_toast("Desbloquea tu Bóveda para autocompletar");
@@ -80,7 +90,38 @@ impl BrowserApp {
             let u_json = serde_json::to_string(user).unwrap_or_else(|_| "\"\"".into());
             let p_json = serde_json::to_string(pass).unwrap_or_else(|_| "\"\"".into());
             let js = format!(
-                "window.__ferrumAutofill ? window.__ferrumAutofill({u_json}, {p_json}) : '0'"
+                r#"(function(username, password) {{
+                    const setVal = (el, val) => {{
+                        if (!el) return;
+                        const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                        if (proto && proto.set) proto.set.call(el, val);
+                        else el.value = val;
+                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    }};
+                    const passInputs = Array.from(document.querySelectorAll('input[type="password"]'))
+                        .filter(el => el.offsetParent !== null);
+                    let filled = 0;
+                    if (passInputs.length) {{
+                        const pw = passInputs[0];
+                        setVal(pw, password);
+                        filled++;
+                        const form = pw.closest('form') || document;
+                        const userCandidates = Array.from(form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="mail" i], input[autocomplete="username"]'))
+                            .filter(el => el.offsetParent !== null && el !== pw);
+                        if (userCandidates.length && username) {{
+                            setVal(userCandidates[0], username);
+                            filled++;
+                        }}
+                    }} else if (username) {{
+                        const email = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="mail" i]');
+                        if (email && email.offsetParent !== null) {{
+                            setVal(email, username);
+                            filled++;
+                        }}
+                    }}
+                    return String(filled);
+                }})({u_json}, {p_json})"#
             );
             let proxy = self.proxy.clone();
             let _ = wv.evaluate_script_with_callback(&js, move |raw| {
@@ -104,8 +145,8 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn apply_user_cosmetic_on_active_tab(&self) {
-        if let Some(tab) = self.active_tab()
+    pub(super) fn apply_user_cosmetic_on_tab(&self, tab_id: u64) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id)
             && let Some(wv) = &tab.webview
             && let Some(host) = extract_host(&tab.url)
         {
@@ -118,6 +159,25 @@ impl BrowserApp {
                 "window.__ferrumSetUserCosmetic && window.__ferrumSetUserCosmetic({css_json});"
             );
             let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    pub(super) fn apply_user_cosmetic_on_active_tab(&self) {
+        self.apply_user_cosmetic_on_tab(self.active_tab_id);
+    }
+
+    pub(super) fn hydrate_newtab_webview(&self, wv: &WebView, is_private: bool) {
+        self.refresh_newtab_snapshot(is_private);
+        if let Ok(snap) = self.newtab_snapshot.read() {
+            let mut cloned = snap.clone();
+            cloned.is_private = is_private;
+            if let Ok(raw_json) = serde_json::to_string(&cloned) {
+                let safe_json = escape_json_for_html_script(&raw_json);
+                let js = format!(
+                    "window.__ferrumHydrateNewTab && window.__ferrumHydrateNewTab({safe_json});"
+                );
+                let _ = wv.evaluate_script(&js);
+            }
         }
     }
 
@@ -338,8 +398,11 @@ impl BrowserApp {
             if let Some(div) = &self.divider_webview {
                 webview_hooks::hide_webview_smooth(div);
             }
-            webview_hooks::hide_webview_smooth(&self.panel_webview);
+            if let Some(pw) = &self.panel_webview {
+                webview_hooks::hide_webview_smooth(pw);
+            }
         } else {
+            self.fullscreen_tab_id = None;
             self.window.set_fullscreen(None);
         }
         self.relayout();
@@ -405,7 +468,9 @@ impl BrowserApp {
         self.close_overlay();
         if self.open_panel == Some(panel) {
             self.open_panel = None;
-            webview_hooks::hide_webview_smooth(&self.panel_webview);
+            if let Some(pw) = &self.panel_webview {
+                webview_hooks::hide_webview_smooth(pw);
+            }
         } else {
             self.open_panel = Some(panel);
         }

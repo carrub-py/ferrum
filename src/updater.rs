@@ -215,8 +215,9 @@ pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
 }
 
 /// Downloads `SHA256SUMS.txt` and `ferrum-browser.exe`, strictly validates SHA-256,
-/// atomically swaps the running Windows executable, and spawns the new version.
-pub fn download_verify_and_install(info: &UpdateInfo) -> Result<String, String> {
+/// atomically swaps the running Windows executable, and spawns the new version
+/// preserving the active `--profile=<id>` if non-default.
+pub fn download_verify_and_install(info: &UpdateInfo, profile_id: &str) -> Result<String, String> {
     if !is_trusted_github_asset_url(&info.exe_download_url)
         || !is_trusted_github_asset_url(&info.sha256_url)
     {
@@ -308,7 +309,12 @@ pub fn download_verify_and_install(info: &UpdateInfo) -> Result<String, String> 
     }
 
     // 5. Launch updated binary (waits briefly so this process persists session & exits cleanly)
-    let _ = Command::new(&current_exe).arg("--post-update-wait").spawn();
+    let mut cmd = Command::new(&current_exe);
+    cmd.arg("--post-update-wait");
+    if !profile_id.is_empty() && profile_id != crate::profiles::DEFAULT_PROFILE_ID {
+        cmd.arg(format!("--profile={profile_id}"));
+    }
+    let _ = cmd.spawn();
 
     Ok(info.version.clone())
 }

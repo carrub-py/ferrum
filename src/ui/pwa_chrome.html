@@ -41,6 +41,7 @@
   .btn.close:hover { background: rgba(255, 69, 58, 0.85); color: #fff; }
   .sep { width: 1px; height: 13px; background: rgba(255, 255, 255, 0.08); margin: 0 4px; }
   .lock { color: #30d158; display: grid; place-items: center; }
+  .lock.warn { color: #ff9f0a; }
   .toast {
     position: fixed; top: 4px; left: 50%; transform: translateX(-50%);
     height: 24px; padding: 0 11px; border-radius: 999px;
@@ -60,7 +61,7 @@
     <button class="btn" id="reload" title="Recargar"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
   </div>
   <div class="center">
-    <span class="lock"><svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
+    <span class="lock" id="lk"><svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
     <span class="title" id="t">Ferrum App</span>
     <span class="host" id="h"></span>
   </div>
@@ -76,13 +77,25 @@
 <script>
   const send = (p) => { try { window.ipc.postMessage(JSON.stringify(p)); } catch (_) {} };
   let toastTimer = null, lastToast = null;
+  const SVG_LOCK = '<svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+  const SVG_WARN = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+  let curLoading = false;
   window.__ferrumUpdateState = (s) => {
     const active = s.tabs.find(x => x.id === s.active_tab_id);
     if (active) {
+      curLoading = !!active.loading;
       document.getElementById('back').disabled = !active.can_go_back;
       document.getElementById('fwd').disabled = !active.can_go_forward;
       document.getElementById('t').textContent = s.pwa_title || active.title || 'Ferrum App';
       document.getElementById('h').textContent = active.host ? '· ' + active.host.replace(/^www\./, '') : '';
+      const isHttps = (active.display_url || '').startsWith('https://');
+      const warn = !isHttps || !!active.is_punycode;
+      const lk = document.getElementById('lk');
+      lk.className = warn ? 'lock warn' : 'lock';
+      lk.innerHTML = warn ? SVG_WARN : SVG_LOCK;
+      lk.title = active.is_punycode
+        ? 'Alerta: dominio Punycode (xn--)'
+        : (isHttps ? 'Conexión HTTPS segura' : 'Conexión sin cifrado HTTPS');
     }
     const toast = document.getElementById('toast');
     if (s.toast && s.toast !== lastToast) {
@@ -100,7 +113,7 @@
   });
   document.getElementById('back').onclick = () => send({ cmd: 'go_back' });
   document.getElementById('fwd').onclick = () => send({ cmd: 'go_forward' });
-  document.getElementById('reload').onclick = () => send({ cmd: 'reload' });
+  document.getElementById('reload').onclick = () => send({ cmd: curLoading ? 'stop' : 'reload' });
   document.getElementById('copy').onclick = () => send({ cmd: 'copy_clean_url' });
   document.getElementById('open-full').onclick = () => send({ cmd: 'open_current_in_full_browser' });
   document.getElementById('min').onclick = () => send({ cmd: 'window_minimize' });

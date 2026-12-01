@@ -103,7 +103,12 @@ impl UserScriptStore {
 }
 
 pub fn pattern_matches_host(pattern_list: &str, host: &str) -> bool {
-    let clean_host = host.trim().to_ascii_lowercase();
+    let clean_host = host
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if clean_host.is_empty() {
         return false;
     }
@@ -112,21 +117,25 @@ pub fn pattern_matches_host(pattern_list: &str, host: &str) -> bool {
         if p.is_empty() {
             continue;
         }
-        if p == "*" || p == "*://*/*" {
+        if p == "*" || p == "*://*/*" || p == "<all_urls>" {
             return true;
         }
-        let stripped = p
-            .strip_prefix("https://")
-            .or_else(|| p.strip_prefix("http://"))
-            .unwrap_or(&p)
+        let after_scheme = p.split_once("://").map(|(_, rest)| rest).unwrap_or(&p);
+        let host_part = after_scheme
             .split('/')
             .next()
-            .unwrap_or(&p);
-        if let Some(suffix) = stripped.strip_prefix("*.") {
+            .unwrap_or(after_scheme)
+            .split(':')
+            .next()
+            .unwrap_or(after_scheme);
+        if host_part == "*" {
+            return true;
+        }
+        if let Some(suffix) = host_part.strip_prefix("*.") {
             if clean_host == suffix || clean_host.ends_with(&format!(".{suffix}")) {
                 return true;
             }
-        } else if clean_host == stripped || clean_host.ends_with(&format!(".{stripped}")) {
+        } else if clean_host == host_part || clean_host.ends_with(&format!(".{host_part}")) {
             return true;
         }
     }
@@ -172,10 +181,14 @@ fn starter_userscripts() -> Vec<UserScript> {
 }
 
 fn write_json<T: Serialize>(path: &PathBuf, value: &T) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let content = serde_json::to_string_pretty(value)?;
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path).or_else(|_| fs::write(path, serde_json::to_string_pretty(value)?))
+    fs::write(&tmp, &content)?;
+    fs::rename(&tmp, path).or_else(|_| {
+        let r = fs::write(path, &content);
+        let _ = fs::remove_file(&tmp);
+        r
+    })
 }
 
 #[cfg(test)]
@@ -186,6 +199,11 @@ mod tests {
     fn matches_userscript_host_patterns() {
         assert!(pattern_matches_host("*", "example.com"));
         assert!(pattern_matches_host("*.github.com", "gist.github.com"));
+        assert!(pattern_matches_host(
+            "*://*.youtube.com/*",
+            "www.youtube.com"
+        ));
+        assert!(pattern_matches_host("https://github.com/*", "github.com"));
         assert!(pattern_matches_host("youtube.com", "www.youtube.com"));
         assert!(!pattern_matches_host("github.com", "gitlab.com"));
     }

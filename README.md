@@ -43,13 +43,14 @@ Ve a la página de [**Último Release**](https://github.com/carrub-py/ferrum/rel
 | `Ctrl+N` / `Ctrl+Shift+M` | Nueva ventana / Mover pestaña a nueva ventana |
 | `Ctrl+Shift+N` | Nueva pestaña privada (Incógnito) |
 | `Ctrl+Alt+1..9` | Cambiar de Espacio de trabajo |
-| `Ctrl+L` / `Ctrl+Shift+L` | Enfocar barra / Autocompletar contraseña |
-| `Ctrl+K` / `Shift+Esc` | Paleta de comandos / Monitor de pestañas y RAM |
+| `Ctrl+L` / `Alt+D` / `Ctrl+Shift+L` | Enfocar barra / Autocompletar contraseña |
+| `Ctrl+K` / `Shift+Esc` | Paleta de comandos (`↑↓ Enter`) / Monitor de pestañas y RAM |
 | `Ctrl+\` | Activar o cerrar Vista Dividida |
 | `Alt+E` | Selector visual de elementos (Escudo) |
-| `Alt+R` / `Alt+D` / `Alt+P` | Modo Lectura / Oscuro OLED / Picture-in-Picture |
+| `Alt+R` / `Alt+Shift+D` / `Alt+P` | Modo Lectura / Oscuro OLED / Picture-in-Picture |
+| `Ctrl+R` / `Ctrl+Shift+R` | Recargar / Recargar ignorando caché |
 | `Ctrl+Shift+S` / `Ctrl+Shift+C` | Captura PNG / Copiar URL limpia |
-| `Ctrl+H` / `Ctrl+J` / `Ctrl+F` | Historial / Descargas / Buscar en página |
+| `Ctrl+H` / `Ctrl+J` / `Ctrl+F` (`F3`) | Historial / Descargas / Buscar en página |
 
 ## Compilar desde el código fuente
 
@@ -67,7 +68,7 @@ cargo build --release
 1. Actualiza `version` en `Cargo.toml` y `CHANGELOG.md`.
 2. Haz commit y sube una etiqueta `v*`:
    ```powershell
-   git tag -a v0.6.0 -m "Ferrum Browser v0.6.0"
+   git tag -a v0.9.0 -m "Ferrum Browser v0.9.0"
    git push origin main --tags
    ```
 3. **GitHub Actions** compilará automáticamente `ferrum-browser.exe`, el portable `ferrum-browser-windows-x64.zip`, el instalador `ferrum-browser-setup-x64.exe` y `SHA256SUMS.txt`, publicando el Release para descarga directa y actualización automática de todos los usuarios.

@@ -263,7 +263,10 @@
 
   <div class="recovery-banner" id="recovery-banner" style="display:none">
     <span>Sesión anterior recuperada tras cierre inesperado · Tus pestañas esperan hibernadas para iniciar sin fallos.</span>
-    <button class="ob-btn" id="btn-rec-tasks" style="height:26px;font-size:11px;">Ver monitor</button>
+    <div style="display:flex;gap:6px;flex-shrink:0;">
+      <button class="ob-btn" id="btn-rec-tasks" style="height:26px;font-size:11px;">Ver monitor</button>
+      <button class="ob-btn ghost" id="btn-rec-dismiss" style="height:26px;padding:0 8px;font-size:13px;" title="Descartar aviso">×</button>
+    </div>
   </div>
 
   <div class="onboard-card" id="onboard-card" style="display:none"></div>
@@ -305,20 +308,9 @@
 </div>
 
 <script>
-  const DATA = __FERRUM_NEWTAB_DATA__;
+  let DATA = __FERRUM_NEWTAB_DATA__;
+  let clockTimer = null;
   const ACCENT_MAP = { silver: '#e5e5ea', sapphire: '#64d2ff', emerald: '#30d158', amethyst: '#bf5af2', amber: '#ff9f0a', rose: '#ff375f' };
-  document.documentElement.style.setProperty('--accent', ACCENT_MAP[DATA.accent_theme] || '#e5e5ea');
-  if (DATA.newtab_style && !DATA.is_private) {
-    document.body.classList.add('nt-' + DATA.newtab_style);
-  }
-  if (DATA.newtab_style === 'minimal' && !DATA.is_private) {
-    const tickClock = () => {
-      const now = new Date();
-      document.getElementById('wm').textContent = now.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
-    };
-    tickClock();
-    setInterval(tickClock, 15000);
-  }
   const send = (p) => { try { window.ipc.postMessage(JSON.stringify(p)); } catch (_) {} };
   const esc = (s) => String(s || '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   const engineNames = { duckduckgo: 'DuckDuckGo', google: 'Google', brave: 'Brave Search', startpage: 'Startpage', bing: 'Bing' };
@@ -336,15 +328,10 @@
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
   };
 
-  if (DATA.recovered_from_crash && !DATA.is_private) {
-    document.getElementById('recovery-banner').style.display = 'flex';
-    document.getElementById('btn-rec-tasks').onclick = () => send({ cmd: 'toggle_panel', panel: 'tasks' });
-  }
-
-  // ---- 3-STEP WELCOME ONBOARDING WIZARD ----
   let obStep = 1;
   let chosenLayout = DATA.layout_mode || 'minimal';
   const obCard = document.getElementById('onboard-card');
+
   function renderOnboarding() {
     if (!DATA.show_onboarding || DATA.is_private) {
       obCard.style.display = 'none';
@@ -377,7 +364,7 @@
           renderOnboarding();
         };
       });
-      document.getElementById('ob-skip').onclick = () => { obCard.style.display = 'none'; send({ cmd: 'complete_onboarding' }); };
+      document.getElementById('ob-skip').onclick = () => { DATA.show_onboarding = false; obCard.style.display = 'none'; send({ cmd: 'complete_onboarding' }); };
       document.getElementById('ob-next').onclick = () => { obStep = 2; renderOnboarding(); };
     } else if (obStep === 2) {
       obCard.innerHTML = `
@@ -422,65 +409,97 @@
       document.getElementById('ob-sc').onclick = (e) => { send({ cmd: 'create_windows_shortcuts' }); e.target.textContent = 'Accesos creados ✓'; };
       document.getElementById('ob-vault').onclick = () => send({ cmd: 'toggle_panel', panel: 'vault' });
       document.getElementById('ob-prev').onclick = () => { obStep = 2; renderOnboarding(); };
-      document.getElementById('ob-done').onclick = () => { obCard.style.display = 'none'; send({ cmd: 'complete_onboarding' }); };
+      document.getElementById('ob-done').onclick = () => { DATA.show_onboarding = false; obCard.style.display = 'none'; send({ cmd: 'complete_onboarding' }); };
     }
   }
-  renderOnboarding();
 
-  if (DATA.is_private) {
-    document.body.classList.add('private-page');
-    document.getElementById('wm').textContent = 'Navegación privada';
-    document.getElementById('sub').textContent = 'Sesión aislada · Sin historial ni cookies guardadas';
-  } else {
-    document.getElementById('sub').textContent = `${DATA.workspace_name || 'General'} · ${engineNames[DATA.search_engine] || 'DuckDuckGo'}`;
-  }
-
-  const blocked = DATA.total_blocked || 0;
-  document.getElementById('priv-headline').textContent = blocked > 0
-    ? `Ferrum ha bloqueado ${blocked} rastreadores y anuncios`
-    : 'Protección de privacidad activa';
-  const tags = [];
-  if (DATA.bytes_saved) tags.push(`${fmtBytes(DATA.bytes_saved)} ahorrados`);
-  if (DATA.https_only) tags.push('HTTPS-Only');
-  if (DATA.anti_fingerprint) tags.push('GPC');
-  tags.push(`${DATA.rules_count || 0} reglas activas`);
-  document.getElementById('priv-detail').textContent = tags.join(' · ');
-
-  const grid = document.getElementById('fav-grid');
-  const bms = (DATA.bookmarks || []).slice(0, 12);
-  if (!bms.length) document.getElementById('fav-sec').style.display = 'none';
-  for (const bm of bms) {
-    const a = document.createElement('a');
-    a.className = 'fav-tile';
-    a.href = bm.url;
-    a.title = bm.title + '\n' + bm.url;
-    const h = hostOf(bm.url);
-    const letter = (h[0] || 'F').toUpperCase();
-    const sq = document.createElement('div');
-    sq.className = 'fav-squircle';
-    const orig = originOf(bm.url);
-    if (orig && (orig.startsWith('https://') || orig.startsWith('http://'))) {
-      const img = document.createElement('img');
-      img.referrerPolicy = 'no-referrer';
-      img.src = orig + '/favicon.ico';
-      img.alt = letter;
-      img.onerror = () => { sq.textContent = letter; };
-      sq.appendChild(img);
+  function renderNewTab(d) {
+    DATA = d;
+    chosenLayout = d.layout_mode || chosenLayout;
+    document.documentElement.style.setProperty('--accent', ACCENT_MAP[d.accent_theme] || '#e5e5ea');
+    document.body.className = '';
+    if (d.newtab_style && !d.is_private) {
+      document.body.classList.add('nt-' + d.newtab_style);
+    }
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+    if (d.is_private) {
+      document.body.classList.add('private-page');
+      document.getElementById('wm').textContent = 'Navegación privada';
+      document.getElementById('sub').textContent = 'Sesión aislada · Sin historial ni cookies guardadas';
     } else {
-      sq.textContent = letter;
+      if (d.newtab_style === 'minimal') {
+        const tickClock = () => {
+          const now = new Date();
+          document.getElementById('wm').textContent = now.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+        };
+        tickClock();
+        clockTimer = setInterval(tickClock, 15000);
+      } else {
+        document.getElementById('wm').textContent = 'Ferrum';
+      }
+      document.getElementById('sub').textContent = `${d.workspace_name || 'General'} · ${engineNames[d.search_engine] || 'DuckDuckGo'}`;
     }
-    const nm = document.createElement('span');
-    nm.className = 'fav-name';
-    nm.textContent = bm.title;
-    a.append(sq, nm);
-    a.onclick = (e) => { e.preventDefault(); send({ cmd: 'open_url', url: bm.url, new_tab: e.ctrlKey || e.metaKey }); };
-    grid.appendChild(a);
-  }
 
-  const closed = DATA.is_private ? [] : (DATA.closed_tabs || []).slice(0, 6);
-  if (closed.length) {
-    document.getElementById('closed-sec').style.display = '';
+    const recBanner = document.getElementById('recovery-banner');
+    if (d.recovered_from_crash && !d.is_private) {
+      recBanner.style.display = 'flex';
+      document.getElementById('btn-rec-tasks').onclick = () => send({ cmd: 'toggle_panel', panel: 'tasks' });
+      document.getElementById('btn-rec-dismiss').onclick = () => { recBanner.style.display = 'none'; send({ cmd: 'dismiss_crash_banner' }); };
+    } else {
+      recBanner.style.display = 'none';
+    }
+
+    renderOnboarding();
+
+    const blocked = d.total_blocked || 0;
+    document.getElementById('priv-headline').textContent = blocked > 0
+      ? `Ferrum ha bloqueado ${blocked} rastreadores y anuncios`
+      : 'Protección de privacidad activa';
+    const tags = [];
+    if (d.bytes_saved) tags.push(`${fmtBytes(d.bytes_saved)} ahorrados`);
+    if (d.https_only) tags.push('HTTPS-Only');
+    if (d.anti_fingerprint) tags.push('GPC');
+    tags.push(`${d.rules_count || 0} reglas activas`);
+    document.getElementById('priv-detail').textContent = tags.join(' · ');
+
+    const grid = document.getElementById('fav-grid');
+    grid.innerHTML = '';
+    const bms = (d.bookmarks || []).slice(0, 12);
+    document.getElementById('fav-sec').style.display = bms.length ? '' : 'none';
+    for (const bm of bms) {
+      const a = document.createElement('a');
+      a.className = 'fav-tile';
+      a.href = bm.url;
+      a.title = bm.title + '\n' + bm.url;
+      const h = hostOf(bm.url);
+      const letter = (h[0] || 'F').toUpperCase();
+      const sq = document.createElement('div');
+      sq.className = 'fav-squircle';
+      const orig = originOf(bm.url);
+      // Avoid external /favicon.ico pings when inside a Private Tab!
+      if (!d.is_private && orig && (orig.startsWith('https://') || orig.startsWith('http://'))) {
+        const img = document.createElement('img');
+        img.referrerPolicy = 'no-referrer';
+        img.src = orig + '/favicon.ico';
+        img.alt = letter;
+        img.onerror = () => { sq.textContent = letter; };
+        sq.appendChild(img);
+      } else {
+        sq.textContent = letter;
+      }
+      const nm = document.createElement('span');
+      nm.className = 'fav-name';
+      nm.textContent = bm.title;
+      a.append(sq, nm);
+      a.onclick = (e) => { e.preventDefault(); send({ cmd: 'open_url', url: bm.url, new_tab: e.ctrlKey || e.metaKey }); };
+      grid.appendChild(a);
+    }
+
+    const closed = d.is_private ? [] : (d.closed_tabs || []).slice(0, 6);
+    const closedSec = document.getElementById('closed-sec');
     const strip = document.getElementById('closed-strip');
+    strip.innerHTML = '';
+    closedSec.style.display = closed.length ? '' : 'none';
     for (const c of closed) {
       const btn = document.createElement('button');
       btn.className = 'closed-chip';
@@ -490,12 +509,12 @@
       btn.onclick = () => send({ cmd: 'reopen_closed_url', url: c.url });
       strip.appendChild(btn);
     }
-  }
 
-  const recents = DATA.is_private ? [] : (DATA.recent_history || []).slice(0, 5);
-  if (recents.length) {
-    document.getElementById('recent-sec').style.display = '';
+    const recents = d.is_private ? [] : (d.recent_history || []).slice(0, 5);
+    const recentSec = document.getElementById('recent-sec');
     const list = document.getElementById('recent-list');
+    list.innerHTML = '';
+    recentSec.style.display = recents.length ? '' : 'none';
     for (const h of recents) {
       const a = document.createElement('a');
       a.className = 'recent-row';
@@ -508,10 +527,19 @@
     }
   }
 
+  window.__ferrumHydrateNewTab = renderNewTab;
+  renderNewTab(DATA);
+
   document.getElementById('search-form').onsubmit = (e) => {
     e.preventDefault();
     const v = document.getElementById('q').value.trim();
-    if (v) send({ cmd: 'navigate', input: v });
+    if (!v) return;
+    if (v === '@tabs' || v === '@bm' || v === '@hist') {
+      const panelMap = { '@tabs': 'commands', '@bm': 'bookmarks', '@hist': 'history' };
+      send({ cmd: 'toggle_panel', panel: panelMap[v] });
+      return;
+    }
+    send({ cmd: 'navigate', input: v });
   };
   document.getElementById('btn-cmd').onclick = () => send({ cmd: 'toggle_panel', panel: 'commands' });
   document.getElementById('privacy-card').onclick = () => send({ cmd: 'toggle_panel', panel: 'shield' });

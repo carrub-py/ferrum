@@ -4,6 +4,9 @@ impl BrowserApp {
     pub(super) fn handle_context_action(&mut self, action: ContextMenuAction) {
         match action {
             ContextMenuAction::OpenLinkNewTab(url) => {
+                if is_dangerous_scheme(&url) {
+                    return;
+                }
                 let clean = sanitize_navigation_url(
                     &url,
                     self.storage.settings.https_only,
@@ -13,6 +16,9 @@ impl BrowserApp {
                 let _ = self.create_tab(&clean, true, is_priv);
             }
             ContextMenuAction::OpenLinkSplit(url) => {
+                if is_dangerous_scheme(&url) {
+                    return;
+                }
                 let clean = sanitize_navigation_url(
                     &url,
                     self.storage.settings.https_only,
@@ -26,6 +32,9 @@ impl BrowserApp {
                 }
             }
             ContextMenuAction::OpenLinkPrivate(url) => {
+                if is_dangerous_scheme(&url) {
+                    return;
+                }
                 let clean = sanitize_navigation_url(
                     &url,
                     self.storage.settings.https_only,
@@ -34,6 +43,9 @@ impl BrowserApp {
                 let _ = self.create_tab(&clean, true, true);
             }
             ContextMenuAction::CopyCleanLink(url) => {
+                if is_dangerous_scheme(&url) {
+                    return;
+                }
                 let clean = strip_tracking_params(&url);
                 if webview_hooks::copy_text_to_clipboard(&clean) {
                     self.show_toast("Enlace limpio copiado al portapapeles");
@@ -75,6 +87,11 @@ impl BrowserApp {
                 ShortcutAction::Reload => {
                     if let Some(wv) = self.active_webview() {
                         let _ = wv.reload();
+                    }
+                }
+                ShortcutAction::HardReload => {
+                    if let Some(wv) = self.active_webview() {
+                        webview_hooks::hard_reload(wv);
                     }
                 }
                 ShortcutAction::GoBack => {
@@ -164,16 +181,38 @@ impl BrowserApp {
             ShortcutAction::OpenCommands => {
                 self.close_overlay();
                 self.open_panel_to(PanelTab::Commands);
-                let _ = self.panel_webview.focus();
-                let _ = self.panel_webview.evaluate_script(
-                    "setTimeout(() => window.__ferrumFocusCommands && window.__ferrumFocusCommands(), 30);",
-                );
+                if let Some(pw) = &self.panel_webview {
+                    let _ = pw.focus();
+                    let _ = pw.evaluate_script(
+                        "setTimeout(() => window.__ferrumFocusCommands && window.__ferrumFocusCommands(), 30);",
+                    );
+                }
             }
             ShortcutAction::OpenFind => self.open_find(),
+            ShortcutAction::FindNext => {
+                if self.find.open && !self.find.query.is_empty() {
+                    self.run_find(self.find.query.clone(), self.find.case_sensitive, 1);
+                } else {
+                    self.open_find();
+                }
+            }
+            ShortcutAction::FindPrev => {
+                if self.find.open && !self.find.query.is_empty() {
+                    self.run_find(self.find.query.clone(), self.find.case_sensitive, -1);
+                } else {
+                    self.open_find();
+                }
+            }
             ShortcutAction::ToggleDownloads => self.toggle_panel(PanelTab::Downloads),
             ShortcutAction::Reload => {
                 if let Some(wv) = self.active_webview() {
                     let _ = wv.reload();
+                }
+            }
+            ShortcutAction::HardReload => {
+                if let Some(wv) = self.active_webview() {
+                    webview_hooks::hard_reload(wv);
+                    self.show_toast("Recargando sin caché...");
                 }
             }
             ShortcutAction::ToggleHistory => self.toggle_panel(PanelTab::History),
@@ -231,6 +270,13 @@ impl BrowserApp {
                     self.audio_hub_open = false;
                     self.relayout();
                     self.ui_dirty = true;
+                } else if self.open_panel.is_some() {
+                    self.open_panel = None;
+                    if let Some(pw) = &self.panel_webview {
+                        webview_hooks::hide_webview_smooth(pw);
+                    }
+                    self.relayout();
+                    self.ui_dirty = true;
                 } else if self.is_fullscreen {
                     self.set_fullscreen(false);
                 }
@@ -273,8 +319,8 @@ impl BrowserApp {
             IpcCommand::OmniboxQuery { query, left, width } => {
                 self.handle_omnibox_query(query, left, width);
             }
-            IpcCommand::OmniboxKey { key } => {
-                self.handle_omnibox_key(&key);
+            IpcCommand::OmniboxKey { key, alt_key } => {
+                self.handle_omnibox_key(&key, alt_key);
             }
             IpcCommand::OmniboxClose => {
                 if self.overlay_mode == OverlayMode::Suggestions {
@@ -282,7 +328,7 @@ impl BrowserApp {
                 }
             }
             IpcCommand::SelectSuggestion { index } => {
-                self.execute_suggestion(index);
+                self.execute_suggestion(index, false);
             }
             IpcCommand::ToggleSiteInfoPopover { left } => {
                 self.toggle_site_info_popover(left);
@@ -346,6 +392,17 @@ impl BrowserApp {
             }
             IpcCommand::CompleteOnboarding => {
                 self.complete_onboarding();
+            }
+            IpcCommand::DismissCrashBanner => {
+                self.recovered_from_crash = false;
+                for tab in &self.tabs {
+                    if is_internal_url(&tab.url)
+                        && let Some(wv) = &tab.webview
+                    {
+                        self.hydrate_newtab_webview(wv, tab.is_private);
+                    }
+                }
+                self.ui_dirty = true;
             }
             IpcCommand::SaveGistSyncConfig {
                 token,
@@ -505,7 +562,19 @@ impl BrowserApp {
             }
             IpcCommand::NewTab { url, private } => {
                 self.close_overlay();
-                let target = url.unwrap_or_else(|| INTERNAL_NEWTAB_URL.to_string());
+                let target = match url {
+                    Some(u) if !u.trim().is_empty() && !is_internal_url(&u) => {
+                        if is_dangerous_scheme(&u) {
+                            return;
+                        }
+                        sanitize_navigation_url(
+                            &u,
+                            self.storage.settings.https_only,
+                            self.storage.settings.strip_tracking_params,
+                        )
+                    }
+                    _ => INTERNAL_NEWTAB_URL.to_string(),
+                };
                 let is_priv = private.unwrap_or(false);
                 let _ = self.create_tab(&target, true, is_priv);
                 if target == INTERNAL_NEWTAB_URL {
@@ -581,6 +650,9 @@ impl BrowserApp {
             IpcCommand::ReorderTab { from_id, to_id } => self.reorder_tab(from_id, to_id),
             IpcCommand::ReopenClosedTab => self.handle_shortcut(ShortcutAction::ReopenClosedTab),
             IpcCommand::ReopenClosedUrl { url } => {
+                if is_dangerous_scheme(&url) {
+                    return;
+                }
                 self.closed_tabs.retain(|c| c.url != url);
                 let _ = self.create_tab(&url, true, false);
             }
@@ -642,24 +714,78 @@ impl BrowserApp {
             }
             IpcCommand::ToggleWorkspaceIsolation { id } => {
                 let state = self.storage.toggle_workspace_isolation(&id);
+                // Re-bind existing non-private tabs in this workspace to the updated container profile
+                if let Some(spare) = &self.spare_tab
+                    && spare.workspace_id == id
+                    && let Some(sp) = self.spare_tab.take()
+                {
+                    webview_hooks::destroy_webview_smooth(sp.webview);
+                }
+                let ws_tab_ids: Vec<u64> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.workspace_id == id && !t.is_private && t.webview.is_some())
+                    .map(|t| t.id)
+                    .collect();
+                for tid in ws_tab_ids {
+                    if tid == self.active_tab_id || self.split_tab_id == Some(tid) {
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid)
+                            && let Some(old_wv) = tab.webview.take()
+                        {
+                            tab.is_visible = false;
+                            tab.is_suspended = false;
+                            webview_hooks::destroy_webview_smooth(old_wv);
+                        }
+                        self.ensure_tab_awake(tid);
+                    } else {
+                        self.hibernate_tab(tid, true);
+                    }
+                }
+                self.relayout();
                 self.show_toast(if state {
-                    "Contenedor aislado activado para nuevas pestañas de este espacio"
+                    "Contenedor aislado activado en este espacio"
                 } else {
                     "Contenedor aislado desactivado"
                 });
                 self.ui_dirty = true;
             }
             IpcCommand::DeleteWorkspace { id } => {
+                let was_isolated = self.is_workspace_isolated(&id);
                 if self.storage.remove_workspace(&id) {
+                    let dst_isolated = self.is_workspace_isolated("ws_general");
+                    let mut migrated_ids = Vec::new();
                     for tab in &mut self.tabs {
                         if tab.workspace_id == id {
                             tab.workspace_id = "ws_general".to_string();
+                            tab.group_id = None;
+                            if was_isolated != dst_isolated
+                                && !tab.is_private
+                                && tab.webview.is_some()
+                            {
+                                migrated_ids.push(tab.id);
+                            }
+                        }
+                    }
+                    self.tab_groups.retain(|g| g.workspace_id != id);
+                    for tid in migrated_ids {
+                        if tid == self.active_tab_id || self.split_tab_id == Some(tid) {
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid)
+                                && let Some(old_wv) = tab.webview.take()
+                            {
+                                tab.is_visible = false;
+                                tab.is_suspended = false;
+                                webview_hooks::destroy_webview_smooth(old_wv);
+                            }
+                            self.ensure_tab_awake(tid);
+                        } else {
+                            self.hibernate_tab(tid, true);
                         }
                     }
                     if self.active_workspace_id == id {
                         self.active_workspace_id = "ws_general".to_string();
                     }
                     self.save_session_now();
+                    self.relayout();
                     self.ui_dirty = true;
                 }
             }
@@ -667,8 +793,55 @@ impl BrowserApp {
                 tab_id,
                 workspace_id,
             } => {
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.workspace_id = workspace_id;
+                if !self
+                    .storage
+                    .settings
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == workspace_id)
+                {
+                    return;
+                }
+                let dst_isolated = self.is_workspace_isolated(&workspace_id);
+                let mut need_rebind = false;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && tab.workspace_id != workspace_id
+                {
+                    let src_isolated = self
+                        .storage
+                        .settings
+                        .workspaces
+                        .iter()
+                        .any(|w| w.id == tab.workspace_id && w.isolated_container);
+                    tab.workspace_id = workspace_id.clone();
+                    tab.group_id = None;
+                    need_rebind =
+                        src_isolated != dst_isolated && !tab.is_private && tab.webview.is_some();
+                }
+                if self.split_tab_id == Some(tab_id) {
+                    self.split_tab_id = None;
+                }
+                self.prune_empty_tab_groups();
+                if need_rebind
+                    && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && let Some(old_wv) = tab.webview.take()
+                {
+                    tab.is_visible = false;
+                    tab.is_suspended = false;
+                    webview_hooks::destroy_webview_smooth(old_wv);
+                }
+                if tab_id == self.active_tab_id && workspace_id != self.active_workspace_id {
+                    if let Some(next_in_ws) = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.workspace_id == self.active_workspace_id)
+                        .map(|t| t.id)
+                    {
+                        self.switch_tab(next_in_ws);
+                    } else {
+                        self.active_workspace_id = workspace_id;
+                        self.ensure_tab_awake(tab_id);
+                    }
                 }
                 self.context_tab_id = None;
                 self.save_session_now();
@@ -794,12 +967,12 @@ impl BrowserApp {
                     self.storage.settings.accent_theme = theme;
                     self.storage.save_settings();
                     self.mark_sync_dirty();
-                    self.refresh_newtab_snapshot(false);
-                    if let Some(tab) = self.active_tab()
-                        && is_internal_url(&tab.url)
-                        && let Some(wv) = &tab.webview
-                    {
-                        let _ = wv.load_url(INTERNAL_NEWTAB_URL);
+                    for tab in &self.tabs {
+                        if is_internal_url(&tab.url)
+                            && let Some(wv) = &tab.webview
+                        {
+                            self.hydrate_newtab_webview(wv, tab.is_private);
+                        }
                     }
                     self.ui_dirty = true;
                 }
@@ -810,12 +983,12 @@ impl BrowserApp {
                     self.storage.settings.newtab_style = style;
                     self.storage.save_settings();
                     self.mark_sync_dirty();
-                    self.refresh_newtab_snapshot(false);
-                    if let Some(tab) = self.active_tab()
-                        && is_internal_url(&tab.url)
-                        && let Some(wv) = &tab.webview
-                    {
-                        let _ = wv.load_url(INTERNAL_NEWTAB_URL);
+                    for tab in &self.tabs {
+                        if is_internal_url(&tab.url)
+                            && let Some(wv) = &tab.webview
+                        {
+                            self.hydrate_newtab_webview(wv, tab.is_private);
+                        }
                     }
                     self.ui_dirty = true;
                 }
@@ -854,16 +1027,11 @@ impl BrowserApp {
             IpcCommand::ImportBookmarks { browser_id } => {
                 match read_chromium_bookmarks(&browser_id) {
                     Ok(items) => {
-                        let mut added = 0usize;
-                        for b in items {
-                            if self.storage.add_bookmark_in_folder(
-                                &b.title,
-                                &b.url,
-                                b.folder.as_deref(),
-                            ) {
-                                added += 1;
-                            }
-                        }
+                        let batch: Vec<(String, String, Option<String>)> = items
+                            .into_iter()
+                            .map(|b| (b.title, b.url, b.folder))
+                            .collect();
+                        let added = self.storage.import_bookmarks_batch(batch);
                         if added > 0 {
                             self.mark_sync_dirty();
                             self.show_toast(format!("Importados {added} marcadores nuevos"));
@@ -886,8 +1054,13 @@ impl BrowserApp {
                 self.storage.remove_history_entry(&id);
                 self.ui_dirty = true;
             }
+            IpcCommand::SearchHistory { query } => {
+                self.history_search_query = query;
+                self.ui_dirty = true;
+            }
             IpcCommand::ClearHistory => {
                 self.storage.clear_history();
+                self.history_search_query.clear();
                 self.ui_dirty = true;
             }
             IpcCommand::PauseDownload { id } => {
@@ -899,8 +1072,36 @@ impl BrowserApp {
             IpcCommand::CancelDownload { id } => {
                 webview_hooks::cancel_download(&self.download_ops, &id);
             }
-            IpcCommand::OpenDownload { path } => open_file_in_os(&path),
-            IpcCommand::RevealDownload { path } => reveal_file_in_os(&path),
+            IpcCommand::OpenDownload { id } => {
+                if let Some(path) = self
+                    .storage
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.path.clone())
+                {
+                    if Path::new(&path).exists() {
+                        open_file_in_os(&path);
+                    } else {
+                        self.show_toast("El archivo descargado ya no existe en el disco");
+                    }
+                }
+            }
+            IpcCommand::RevealDownload { id } => {
+                if let Some(path) = self
+                    .storage
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.path.clone())
+                {
+                    if Path::new(&path).exists() {
+                        reveal_file_in_os(&path);
+                    } else {
+                        self.show_toast("El archivo descargado ya no existe en el disco");
+                    }
+                }
+            }
             IpcCommand::RemoveDownload { id } => {
                 self.storage.remove_download(&id);
                 self.ui_dirty = true;
@@ -957,7 +1158,9 @@ impl BrowserApp {
             IpcCommand::ClosePanel => {
                 if self.open_panel.is_some() {
                     self.open_panel = None;
-                    webview_hooks::hide_webview_smooth(&self.panel_webview);
+                    if let Some(pw) = &self.panel_webview {
+                        webview_hooks::hide_webview_smooth(pw);
+                    }
                     self.relayout();
                     self.ui_dirty = true;
                 }
@@ -975,6 +1178,7 @@ impl BrowserApp {
                     "Seleccionar carpeta de sincronización de Ferrum"
                 };
                 webview_hooks::pick_native_path_async(
+                    window_hwnd_raw(&self.window),
                     true,
                     title.to_string(),
                     None,
@@ -985,6 +1189,7 @@ impl BrowserApp {
             }
             IpcCommand::BrowseBackupFile => {
                 webview_hooks::pick_native_path_async(
+                    window_hwnd_raw(&self.window),
                     false,
                     "Seleccionar archivo de respaldo cifrado (.ferrum-backup)".to_string(),
                     Some("Respaldos cifrados Ferrum (*.ferrum-backup)".to_string()),
@@ -1131,19 +1336,29 @@ impl BrowserApp {
                 self.ui_dirty = true;
             }
             IpcCommand::SetPermission { kind, mode } => {
-                match kind.as_str() {
-                    "notifications" => self.storage.settings.permissions.notifications = mode,
-                    "geolocation" => self.storage.settings.permissions.geolocation = mode,
-                    "camera_mic" => self.storage.settings.permissions.camera_mic = mode,
-                    "sensors" => self.storage.settings.permissions.sensors = mode,
-                    "clipboard" => self.storage.settings.permissions.clipboard = mode,
-                    _ => {}
+                if self.storage.settings.permissions.set_global(&kind, mode) {
+                    if let Ok(mut p) = self.permissions.write() {
+                        *p = self.storage.settings.permissions.clone();
+                    }
+                    self.storage.save_settings();
+                    self.mark_sync_dirty();
+                    self.ui_dirty = true;
                 }
-                if let Ok(mut p) = self.permissions.write() {
-                    *p = self.storage.settings.permissions.clone();
+            }
+            IpcCommand::SetSitePermission { host, kind, mode } => {
+                if self
+                    .storage
+                    .settings
+                    .permissions
+                    .set_site_override(&host, &kind, mode)
+                {
+                    if let Ok(mut p) = self.permissions.write() {
+                        *p = self.storage.settings.permissions.clone();
+                    }
+                    self.storage.save_settings();
+                    self.mark_sync_dirty();
+                    self.ui_dirty = true;
                 }
-                self.storage.save_settings();
-                self.ui_dirty = true;
             }
             IpcCommand::ToggleSiteAllowlist { host } => {
                 if let Ok(mut engine) = self.adblock.write() {
@@ -1189,12 +1404,19 @@ impl BrowserApp {
                 self.ui_dirty = true;
             }
             IpcCommand::ClearAllBrowsingData => {
-                if let Some(wv) = self.active_webview() {
-                    let _ = wv.clear_all_browsing_data();
+                webview_hooks::clear_profile_browsing_data(&self.chrome_webview);
+                for tab in &self.tabs {
+                    if let Some(wv) = &tab.webview {
+                        webview_hooks::clear_profile_browsing_data(wv);
+                    }
                 }
+                self.site_cookies_host = None;
+                self.site_cookies.clear();
+                self.closed_tabs.clear();
+                self.history_search_query.clear();
                 self.storage.clear_history();
                 self.storage.clear_downloads();
-                self.show_toast("Datos de navegación limpiados");
+                self.show_toast("Datos de navegación limpiados en todos los contenedores");
                 self.ui_dirty = true;
             }
             IpcCommand::RegisterDefaultBrowser => match register_as_windows_browser() {
@@ -1277,12 +1499,31 @@ impl BrowserApp {
                 }
             }
             IpcCommand::VaultAutofill { id } => {
+                let Some((active_url, active_host)) = self
+                    .active_tab()
+                    .and_then(|t| extract_host(&t.url).map(|h| (t.url.clone(), h)))
+                else {
+                    self.show_toast("Abre un sitio web para autocompletar");
+                    return;
+                };
+                if !is_secure_autofill_url(&active_url) {
+                    self.show_toast(
+                        "Por seguridad, Ferrum no autocompleta contraseñas en sitios HTTP sin cifrar",
+                    );
+                    return;
+                }
                 self.vault.touch();
                 let creds = self
                     .vault
                     .find_by_id(&id)
-                    .map(|c| (c.username.clone(), c.password.clone()));
-                if let Some((user, pass)) = creds {
+                    .map(|c| (c.site.clone(), c.username.clone(), c.password.clone()));
+                if let Some((cred_site, user, pass)) = creds {
+                    if !hosts_share_credential_scope(&cred_site, &active_host) {
+                        self.show_toast(format!(
+                            "Esta credencial pertenece a {cred_site} (sitio actual: {active_host})"
+                        ));
+                        return;
+                    }
                     self.inject_autofill(&user, &pass);
                 }
             }
@@ -1437,8 +1678,15 @@ impl BrowserApp {
                 match import_encrypted_backup(&self.storage.data_dir(), &src, &passphrase) {
                     Ok(count) => {
                         self.storage.reload_from_disk();
+                        if let Ok(mut engine) = self.adblock.write() {
+                            engine.sync_from_settings(&self.storage.settings);
+                        }
+                        if let Ok(mut perms) = self.permissions.write() {
+                            *perms = self.storage.settings.permissions.clone();
+                        }
                         self.userscripts.reload();
                         self.vault.lock();
+                        self.sync_page_shield_scripts_on_active_tab();
                         self.relayout();
                         self.show_toast(format!("Respaldo restaurado ({count} módulos)"));
                     }
@@ -1464,4 +1712,15 @@ impl BrowserApp {
             }
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn window_hwnd_raw(window: &Window) -> isize {
+    use tao::platform::windows::WindowExtWindows;
+    window.hwnd()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn window_hwnd_raw(_window: &Window) -> isize {
+    0
 }

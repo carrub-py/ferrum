@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
-use crate::storage::unix_now;
+use crate::navigation::registrable_domain;
+use crate::storage::{generate_id, unix_now};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultCredential {
@@ -174,22 +175,36 @@ impl PasswordVault {
         if clean_site.is_empty() || password.is_empty() {
             return Err("El sitio y la contraseña no pueden estar vacíos.".to_string());
         }
+        let clean_user = username.trim().to_string();
+        let clean_notes = notes.trim().to_string();
+        let norm_site = normalize_site_host(&clean_site);
         let now = unix_now();
-        let id = format!(
-            "cred_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
+
+        // Upsert if an entry for the exact same normalized host + username already exists
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            !norm_site.is_empty()
+                && normalize_site_host(&e.site) == norm_site
+                && e.username.eq_ignore_ascii_case(&clean_user)
+        }) {
+            existing.password.zeroize();
+            existing.password = password;
+            if !clean_notes.is_empty() {
+                existing.notes.zeroize();
+                existing.notes = clean_notes;
+            }
+            existing.updated_at = now;
+            return self.save();
+        }
+
+        let id = generate_id("cred");
         self.entries.insert(
             0,
             VaultCredential {
                 id,
                 site: clean_site,
-                username: username.trim().to_string(),
+                username: clean_user,
                 password,
-                notes: notes.trim().to_string(),
+                notes: clean_notes,
                 updated_at: now,
             },
         );
@@ -220,11 +235,17 @@ impl PasswordVault {
         if h.is_empty() {
             return None;
         }
-        self.entries.iter().find(|c| {
-            let cs = normalize_site_host(&c.site);
-            !cs.is_empty()
-                && (cs == h || h.ends_with(&format!(".{cs}")) || cs.ends_with(&format!(".{h}")))
-        })
+        // Prefer exact host match first, then safe same-registrable-domain match
+        if let Some(exact) = self
+            .entries
+            .iter()
+            .find(|c| normalize_site_host(&c.site) == h)
+        {
+            return Some(exact);
+        }
+        self.entries
+            .iter()
+            .find(|c| hosts_share_credential_scope(&c.site, &h))
     }
 
     pub fn has_credentials_for_host(&self, host: &str) -> bool {
@@ -385,11 +406,16 @@ impl PasswordVault {
 
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("Error al codificar archivo: {e}"))?;
-        let tmp = self.file_path.with_extension("enc.tmp");
+        let tmp = self
+            .file_path
+            .with_extension(format!("enc.{}.tmp", std::process::id()));
         fs::write(&tmp, &json).map_err(|e| format!("No se pudo guardar la bóveda: {e}"))?;
-        fs::rename(&tmp, &self.file_path)
-            .or_else(|_| fs::write(&self.file_path, &json))
-            .map_err(|e| format!("Error al escribir bóveda: {e}"))
+        let res = fs::rename(&tmp, &self.file_path).or_else(|_| {
+            let w = fs::write(&self.file_path, &json);
+            let _ = fs::remove_file(&tmp);
+            w
+        });
+        res.map_err(|e| format!("Error al escribir bóveda: {e}"))
     }
 }
 
@@ -439,6 +465,28 @@ pub fn generate_secure_password(length: usize, include_symbols: bool) -> String 
     chars.into_iter().collect()
 }
 
+/// Verifies whether a stored credential site and a page host safely belong to the same
+/// Mozilla PSL registrable domain (`eTLD+1`), preventing cross-tenant autofill on public
+/// suffixes like `github.io`, `pages.dev`, `vercel.app`, `co.uk`, or `com.ar`.
+pub fn hosts_share_credential_scope(stored_site: &str, page_host: &str) -> bool {
+    let cs = normalize_site_host(stored_site);
+    let h = normalize_site_host(page_host);
+    if cs.is_empty() || h.is_empty() {
+        return false;
+    }
+    if cs == h {
+        return true;
+    }
+    let (Some(reg_cs), Some(reg_h)) = (registrable_domain(&cs), registrable_domain(&h)) else {
+        return false;
+    };
+    if reg_cs != reg_h {
+        return false;
+    }
+    // Only allow subdomain sharing when stored site is the apex registrable domain or parent subdomain
+    cs == reg_cs || h.ends_with(&format!(".{cs}"))
+}
+
 fn normalize_site_host(raw: &str) -> String {
     let s = raw.trim().to_ascii_lowercase();
     let s = s
@@ -453,10 +501,20 @@ fn normalize_site_host(raw: &str) -> String {
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // Mitigate OWASP CSV Formula Injection when opening exported CSVs in Excel/Calc
+    let trimmed = s.trim_start_matches(' ');
+    let safe = if matches!(
+        trimmed.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    ) {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -563,6 +621,20 @@ mod tests {
 
         let pwd = generate_secure_password(20, true);
         assert_eq!(pwd.len(), 20);
+
+        // Public Suffix List isolation + CSV formula-injection guard
+        assert!(hosts_share_credential_scope(
+            "github.com",
+            "gist.github.com"
+        ));
+        assert!(!hosts_share_credential_scope(
+            "app.github.io",
+            "evil.github.io"
+        ));
+        assert!(!hosts_share_credential_scope("app.github.io", "github.io"));
+        assert!(!hosts_share_credential_scope("github.io", "evil.github.io"));
+        assert!(!hosts_share_credential_scope("bank.co.uk", "evil.co.uk"));
+        assert_eq!(csv_escape("=cmd|' /C calc'!A0"), "'=cmd|' /C calc'!A0");
 
         let _ = fs::remove_dir_all(&dir);
     }

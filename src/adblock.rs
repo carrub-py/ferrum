@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use url::Url;
 
-use crate::navigation::is_internal_url;
+use crate::navigation::{is_internal_url, registrable_domain};
 use crate::storage::{
-    BrowserSettings, CategoryBlockTotals, DailyBlockStat, recent_day_keys, today_day_key, unix_now,
+    BrowserSettings, CategoryBlockTotals, DailyBlockStat, is_safe_css_selector, recent_day_keys,
+    today_day_key, unix_now,
 };
 
 const MAX_RECENT_BLOCKED: usize = 80;
@@ -213,6 +214,27 @@ impl AdBlockEngine {
     pub fn install_brave_engine(&mut self, engine: BraveAdblockEngine, rules_count: usize) {
         self.brave_engine = Some(engine);
         self.community_rules_count = rules_count;
+    }
+
+    pub fn sync_from_settings(&mut self, settings: &BrowserSettings) {
+        self.enabled = settings.shield_enabled;
+        self.cosmetic_enabled = settings.cosmetic_filtering;
+        self.block_cookie_banners = settings.block_cookie_banners;
+        self.anti_fingerprint = settings.anti_fingerprint;
+        self.block_popups = settings.block_popups;
+        self.twitch_discreet_ads = settings.twitch_discreet_ads;
+        self.custom_blocked = settings
+            .custom_blocked_domains
+            .iter()
+            .map(|d| normalize_domain(d))
+            .filter(|d| !d.is_empty())
+            .collect();
+        self.allowlist = settings
+            .allowlisted_domains
+            .iter()
+            .map(|d| normalize_domain(d))
+            .filter(|d| !d.is_empty())
+            .collect();
     }
 
     pub fn has_community_lists(&self) -> bool {
@@ -544,20 +566,17 @@ impl AdBlockEngine {
         if res.hide_selectors.is_empty() {
             return None;
         }
-        let selectors: Vec<&str> = res
+        let mut css = String::new();
+        for sel in res
             .hide_selectors
             .iter()
+            .filter(|s| is_safe_css_selector(s))
             .take(180)
-            .map(|s| s.as_str())
-            .collect();
-        if selectors.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "{} {{ display: none !important; visibility: hidden !important; }}",
-                selectors.join(", ")
-            ))
+        {
+            css.push_str(sel);
+            css.push_str(" { display: none !important; visibility: hidden !important; }\n");
         }
+        if css.is_empty() { None } else { Some(css) }
     }
 
     pub fn check_request(
@@ -602,7 +621,7 @@ impl AdBlockEngine {
 
         if is_main_document
             && let Some(site_host) = page_host
-            && registrable_approx(&req_host) == registrable_approx(&site_host.to_ascii_lowercase())
+            && same_registrable_domain(&req_host, site_host)
         {
             return None;
         }
@@ -618,8 +637,7 @@ impl AdBlockEngine {
         if let Some(category) = self.match_builtin_domain(&req_host) {
             if category == BlockCategory::Social
                 && let Some(site_host) = page_host
-                && registrable_approx(&req_host)
-                    == registrable_approx(&site_host.to_ascii_lowercase())
+                && same_registrable_domain(&req_host, site_host)
             {
                 return None;
             }
@@ -656,9 +674,7 @@ impl AdBlockEngine {
                 None => parsed.path().to_ascii_lowercase(),
             };
             let is_third_party = page_host
-                .map(|ph| {
-                    registrable_approx(&req_host) != registrable_approx(&ph.to_ascii_lowercase())
-                })
+                .map(|ph| !same_registrable_domain(&req_host, ph))
                 .unwrap_or(true);
 
             for &(pattern, category, third_party_only) in URL_SUBSTRING_RULES {
@@ -695,7 +711,7 @@ pub fn download_and_compile_filter_lists(
     filters_dir: PathBuf,
 ) -> Result<(BraveAdblockEngine, usize, usize), String> {
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(Duration::from_secs(35)))
         .build();
     let agent: ureq::Agent = config.into();
 
@@ -712,7 +728,11 @@ pub fn download_and_compile_filter_lists(
             )
             .call();
         if let Ok(mut response) = resp
-            && let Ok(text) = response.body_mut().read_to_string()
+            && let Ok(text) = response
+                .body_mut()
+                .with_config()
+                .limit(45 * 1024 * 1024)
+                .read_to_string()
         {
             let count = text
                 .lines()
@@ -739,9 +759,10 @@ pub fn download_and_compile_filter_lists(
     let serialized = engine.serialize();
     let _ = fs::create_dir_all(&filters_dir);
     let dat_path = filters_dir.join(FILTER_DAT_FILENAME);
-    let tmp = dat_path.with_extension("dat.tmp");
-    if fs::write(&tmp, &serialized).is_ok() {
-        let _ = fs::rename(&tmp, &dat_path).or_else(|_| fs::write(&dat_path, &serialized));
+    let tmp = filters_dir.join(format!("{FILTER_DAT_FILENAME}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &serialized).is_ok() && fs::rename(&tmp, &dat_path).is_err() {
+        let _ = fs::write(&dat_path, &serialized);
+        let _ = fs::remove_file(&tmp);
     }
 
     Ok((engine, approx_rules, loaded_sources))
@@ -777,14 +798,14 @@ fn domain_matches_set(host: &str, set: &HashSet<String>) -> bool {
     }
 }
 
-fn registrable_approx(host: &str) -> &str {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() <= 2 {
-        return host;
+fn same_registrable_domain(host_a: &str, host_b: &str) -> bool {
+    if host_a.eq_ignore_ascii_case(host_b) {
+        return true;
     }
-    let last_two_start =
-        host.len() - parts[parts.len() - 1].len() - parts[parts.len() - 2].len() - 1;
-    &host[last_two_start..]
+    match (registrable_domain(host_a), registrable_domain(host_b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn truncate_url(url: &str, max: usize) -> String {
@@ -817,12 +838,18 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
   if (window.__ferrumInjected) return;
   window.__ferrumInjected = true;
   if (location.hostname === 'ferrum.localhost') return;
+  const IS_TOP = (window.top === window);
   const __FERRUM_NONCE = "__FERRUM_BRIDGE_NONCE__";
+  const __rawIpc = (IS_TOP && window.ipc && typeof window.ipc.postMessage === 'function')
+    ? window.ipc.postMessage.bind(window.ipc)
+    : null;
+  const __jsonStr = JSON.stringify;
   const postBridge = (payload) => {
+    if (!IS_TOP || !__rawIpc) return;
     try {
-      if (window.ipc && typeof window.ipc.postMessage === 'function') {
-        window.ipc.postMessage(JSON.stringify(Object.assign({ __ferrum_bridge_nonce: __FERRUM_NONCE }, payload)));
-      }
+      const msg = { __ferrum_bridge_nonce: __FERRUM_NONCE };
+      for (const k of Object.keys(payload)) msg[k] = payload[k];
+      __rawIpc(__jsonStr(msg));
     } catch (_) {}
   };
 
@@ -975,7 +1002,9 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     window.__ferrumAntiFpEnabled = !!enabled;
   };
 
-  // --- 3. IN-PAGE FIND ENGINE ---
+  // --- 3. IN-PAGE FIND ENGINE (Zero-DOM-Mutation CSS Custom Highlight API + Fallback) ---
+  const HAS_HIGHLIGHT_API = (typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function');
+  let findRanges = [];
   let findMarks = [];
   let findIndex = -1;
   let lastFindKey = '';
@@ -985,6 +1014,8 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     const st = document.createElement('style');
     st.id = '__ferrum_find_style';
     st.textContent = `
+      ::highlight(ferrum-find) { background-color: rgba(255, 214, 10, 0.38); color: inherit; }
+      ::highlight(ferrum-find-active) { background-color: #ff9f0a; color: #000; }
       mark.__ferrum_find { background: rgba(255, 214, 10, 0.38) !important; color: inherit !important; border-radius: 3px; padding: 0 1px; }
       mark.__ferrum_find.__ferrum_find_active { background: #ff9f0a !important; color: #000 !important; box-shadow: 0 0 0 2px rgba(255, 159, 10, 0.45); }
     `;
@@ -992,6 +1023,13 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
   }
 
   window.__ferrumFindClear = function() {
+    if (HAS_HIGHLIGHT_API) {
+      try {
+        CSS.highlights.delete('ferrum-find');
+        CSS.highlights.delete('ferrum-find-active');
+      } catch (_) {}
+      findRanges = [];
+    }
     for (const m of findMarks) {
       const p = m.parentNode;
       if (p) {
@@ -1002,7 +1040,7 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     findMarks = [];
     findIndex = -1;
     lastFindKey = '';
-    return JSON.stringify({ current: 0, total: 0 });
+    return __jsonStr({ current: 0, total: 0 });
   };
 
   window.__ferrumFind = function(query, caseSensitive, step) {
@@ -1010,11 +1048,59 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     if (!q) return window.__ferrumFindClear();
     ensureFindStyle();
     const key = (caseSensitive ? '1:' : '0:') + q;
+    const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEXTAREA','INPUT','SELECT','IFRAME','SVG']);
+
+    if (HAS_HIGHLIGHT_API) {
+      if (key !== lastFindKey) {
+        window.__ferrumFindClear();
+        lastFindKey = key;
+        const needle = caseSensitive ? q : q.toLowerCase();
+        const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = walker.nextNode())) {
+          const text = n.nodeValue;
+          const parent = n.parentElement;
+          if (!text || !parent || skip.has(parent.tagName)) continue;
+          if (parent.offsetParent === null && parent.tagName !== 'BODY') continue;
+          const hay = caseSensitive ? text : text.toLowerCase();
+          let pos = 0, idx;
+          while ((idx = hay.indexOf(needle, pos)) !== -1) {
+            const r = document.createRange();
+            r.setStart(n, idx);
+            r.setEnd(n, idx + q.length);
+            findRanges.push(r);
+            pos = idx + q.length;
+            if (findRanges.length >= 2500) break;
+          }
+          if (findRanges.length >= 2500) break;
+        }
+        if (findRanges.length) {
+          CSS.highlights.set('ferrum-find', new Highlight(...findRanges));
+          findIndex = 0;
+        } else {
+          findIndex = -1;
+        }
+      } else if (findRanges.length) {
+        findIndex = (findIndex + (step || 1) + findRanges.length) % findRanges.length;
+      }
+
+      if (findIndex >= 0 && findRanges[findIndex]) {
+        const activeRange = findRanges[findIndex];
+        CSS.highlights.set('ferrum-find-active', new Highlight(activeRange));
+        const el = activeRange.startContainer && activeRange.startContainer.parentElement;
+        if (el && el.scrollIntoView) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        }
+      } else {
+        CSS.highlights.delete('ferrum-find-active');
+      }
+      return __jsonStr({ current: findRanges.length ? findIndex + 1 : 0, total: findRanges.length });
+    }
+
     if (key !== lastFindKey) {
       window.__ferrumFindClear();
       lastFindKey = key;
       const needle = caseSensitive ? q : q.toLowerCase();
-      const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEXTAREA','INPUT','SELECT','IFRAME']);
       const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
       const nodes = [];
       let n;
@@ -1052,7 +1138,7 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     if (findIndex >= 0 && findMarks[findIndex]) {
       findMarks[findIndex].scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
     }
-    return JSON.stringify({ current: findMarks.length ? findIndex + 1 : 0, total: findMarks.length });
+    return __jsonStr({ current: findMarks.length ? findIndex + 1 : 0, total: findMarks.length });
   };
 
   // --- 4. SMART OLED DARK MODE ---
@@ -1071,10 +1157,17 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     return 'true';
   };
 
-  // --- 5. APPLE SAFARI FOCUS READER MODE ---
+  // --- 5. APPLE SAFARI FOCUS READER MODE (TrustedHTML-safe DOM construction) ---
+  let activeReaderClose = null;
   window.__ferrumToggleReader = function() {
+    if (!IS_TOP) return 'false';
+    if (activeReaderClose && document.getElementById('__ferrum_reader_overlay')) {
+      activeReaderClose();
+      return 'false';
+    }
     const existing = document.getElementById('__ferrum_reader_overlay');
     if (existing) { existing.remove(); document.documentElement.style.overflow = ''; return 'false'; }
+
     const candidates = Array.from(document.querySelectorAll('article, main, [role="main"], .post-content, .article-body, .entry-content'));
     let best = null, bestScore = 0;
     for (const el of candidates) {
@@ -1100,65 +1193,84 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     const overlay = document.createElement('div');
     overlay.id = '__ferrum_reader_overlay';
     overlay.dataset.theme = 'obsidian';
-    overlay.innerHTML = `
-      <style>
-        #__ferrum_reader_overlay {
-          position: fixed; inset: 0; z-index: 2147483647; overflow-y: auto;
-          background: #060608; color: #ececf1;
-          font-family: -apple-system, BlinkMacSystemFont, "New York", Georgia, serif;
-          padding: 0 24px 96px;
-        }
-        #__ferrum_reader_overlay[data-theme="sepia"] { background: #191611; color: #e8dcc8; }
-        #__ferrum_reader_overlay[data-theme="light"] { background: #fbfbfd; color: #1d1d1f; }
-        .__fr_prog {
-          position: fixed; top: 0; left: 0; height: 2px; width: 0%;
-          background: rgba(255,255,255,0.65); z-index: 2147483647; transition: width 80ms linear;
-        }
-        .__fr_bar {
-          position: sticky; top: 0; max-width: 700px; margin: 0 auto 36px;
-          padding: 14px 0; display: flex; align-items: center; justify-content: space-between;
-          gap: 8px; flex-wrap: wrap;
-          background: inherit; border-bottom: 1px solid rgba(128,128,128,0.18);
-          font-family: -apple-system, "Segoe UI", system-ui, sans-serif; font-size: 12px;
-        }
-        .__fr_controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-        .__fr_btn {
-          border: 1px solid rgba(128,128,128,0.24); background: rgba(128,128,128,0.1);
-          color: inherit; border-radius: 999px; padding: 5px 11px; cursor: pointer;
-          font-family: inherit; font-size: 12px; font-weight: 500;
-        }
-        .__fr_btn:hover { background: rgba(128,128,128,0.22); }
-        .__fr_btn.speaking { background: rgba(48,209,88,0.22); border-color: rgba(48,209,88,0.5); }
-        .__fr_article { max-width: 660px; margin: 0 auto; font-size: 19px; line-height: 1.75; }
-        .__fr_article h1 { font-size: 34px; line-height: 1.2; margin: 0 0 10px; letter-spacing: -0.02em; }
-        .__fr_meta { font-family: -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; opacity: 0.55; margin-bottom: 32px; }
-        .__fr_article h2, .__fr_article h3 { margin: 28px 0 12px; line-height: 1.3; }
-        .__fr_article p { margin: 0 0 18px; }
-        .__fr_article blockquote { margin: 20px 0; padding: 6px 18px; border-left: 3px solid rgba(128,128,128,0.45); opacity: 0.85; font-style: italic; }
-        .__fr_article pre { background: rgba(128,128,128,0.12); padding: 14px; border-radius: 10px; overflow-x: auto; font-family: Consolas, monospace; font-size: 14px; }
-      </style>
-      <div class="__fr_prog" id="__fr_prog"></div>
-      <div class="__fr_bar">
-        <span style="opacity:0.65;font-weight:500;">Modo Lectura</span>
-        <div class="__fr_controls">
-          <button class="__fr_btn" id="__fr_tts" title="Leer artículo en voz alta">Escuchar</button>
-          <button class="__fr_btn" id="__fr_sm">A-</button>
-          <button class="__fr_btn" id="__fr_lg">A+</button>
-          <button class="__fr_btn" data-th="obsidian">Negro</button>
-          <button class="__fr_btn" data-th="sepia">Sepia</button>
-          <button class="__fr_btn" data-th="light">Claro</button>
-          <button class="__fr_btn" id="__fr_close">Cerrar</button>
-        </div>
-      </div>
-      <article class="__fr_article" id="__fr_body">
-        <h1></h1>
-        <div class="__fr_meta"></div>
-      </article>
+
+    const st = document.createElement('style');
+    st.textContent = `
+      #__ferrum_reader_overlay {
+        position: fixed; inset: 0; z-index: 2147483647; overflow-y: auto;
+        background: #060608; color: #ececf1;
+        font-family: -apple-system, BlinkMacSystemFont, "New York", Georgia, serif;
+        padding: 0 24px 96px;
+      }
+      #__ferrum_reader_overlay[data-theme="sepia"] { background: #191611; color: #e8dcc8; }
+      #__ferrum_reader_overlay[data-theme="light"] { background: #fbfbfd; color: #1d1d1f; }
+      .__fr_prog {
+        position: fixed; top: 0; left: 0; height: 2px; width: 0%;
+        background: rgba(255,255,255,0.65); z-index: 2147483647; transition: width 80ms linear;
+      }
+      .__fr_bar {
+        position: sticky; top: 0; max-width: 700px; margin: 0 auto 36px;
+        padding: 14px 0; display: flex; align-items: center; justify-content: space-between;
+        gap: 8px; flex-wrap: wrap;
+        background: inherit; border-bottom: 1px solid rgba(128,128,128,0.18);
+        font-family: -apple-system, "Segoe UI", system-ui, sans-serif; font-size: 12px;
+      }
+      .__fr_controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+      .__fr_btn {
+        border: 1px solid rgba(128,128,128,0.24); background: rgba(128,128,128,0.1);
+        color: inherit; border-radius: 999px; padding: 5px 11px; cursor: pointer;
+        font-family: inherit; font-size: 12px; font-weight: 500;
+      }
+      .__fr_btn:hover { background: rgba(128,128,128,0.22); }
+      .__fr_btn.speaking { background: rgba(48,209,88,0.22); border-color: rgba(48,209,88,0.5); }
+      .__fr_article { max-width: 660px; margin: 0 auto; font-size: 19px; line-height: 1.75; }
+      .__fr_article h1 { font-size: 34px; line-height: 1.2; margin: 0 0 10px; letter-spacing: -0.02em; }
+      .__fr_meta { font-family: -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; opacity: 0.55; margin-bottom: 32px; }
+      .__fr_article h2, .__fr_article h3 { margin: 28px 0 12px; line-height: 1.3; }
+      .__fr_article p { margin: 0 0 18px; }
+      .__fr_article blockquote { margin: 20px 0; padding: 6px 18px; border-left: 3px solid rgba(128,128,128,0.45); opacity: 0.85; font-style: italic; }
+      .__fr_article pre { background: rgba(128,128,128,0.12); padding: 14px; border-radius: 10px; overflow-x: auto; font-family: Consolas, monospace; font-size: 14px; }
     `;
 
-    const art = overlay.querySelector('#__fr_body');
-    art.querySelector('h1').textContent = title;
-    art.querySelector('.__fr_meta').textContent = `${location.hostname} · ~${readMins} min de lectura · ${wordCount} palabras`;
+    const progEl = document.createElement('div');
+    progEl.className = '__fr_prog';
+
+    const bar = document.createElement('div');
+    bar.className = '__fr_bar';
+    const brand = document.createElement('span');
+    brand.style.cssText = 'opacity:0.65;font-weight:500;';
+    brand.textContent = 'Modo Lectura';
+    const controls = document.createElement('div');
+    controls.className = '__fr_controls';
+
+    const mkBtn = (label, titleAttr) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = '__fr_btn';
+      b.textContent = label;
+      if (titleAttr) b.title = titleAttr;
+      controls.appendChild(b);
+      return b;
+    };
+
+    const ttsBtn = mkBtn('Escuchar', 'Leer artículo en voz alta');
+    const smBtn = mkBtn('A-');
+    const lgBtn = mkBtn('A+');
+    const thObsBtn = mkBtn('Negro');
+    const thSepBtn = mkBtn('Sepia');
+    const thLgtBtn = mkBtn('Claro');
+    const closeBtn = mkBtn('Cerrar');
+    bar.append(brand, controls);
+
+    const art = document.createElement('article');
+    art.className = '__fr_article';
+    const h1 = document.createElement('h1');
+    h1.textContent = title;
+    const meta = document.createElement('div');
+    meta.className = '__fr_meta';
+    meta.textContent = `${location.hostname} · ~${readMins} min de lectura · ${wordCount} palabras`;
+    art.append(h1, meta);
+
     if (!blocks.length) {
       const p = document.createElement('p');
       p.textContent = (best.innerText || '').trim().slice(0, 12000) || 'No se detectó texto legible.';
@@ -1171,10 +1283,10 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
       }
     }
 
+    overlay.append(st, progEl, bar, art);
+
     let fontSize = 19;
     let isSpeaking = false;
-    const ttsBtn = overlay.querySelector('#__fr_tts');
-    const progEl = overlay.querySelector('#__fr_prog');
     overlay.addEventListener('scroll', () => {
       const max = Math.max(1, overlay.scrollHeight - overlay.clientHeight);
       progEl.style.width = Math.min(100, Math.round((overlay.scrollTop / max) * 100)) + '%';
@@ -1199,16 +1311,25 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
       window.speechSynthesis.cancel();
       window.speechSynthesis.speak(utt);
     };
-    overlay.querySelector('#__fr_sm').onclick = () => { fontSize = Math.max(14, fontSize - 2); art.style.fontSize = fontSize + 'px'; };
-    overlay.querySelector('#__fr_lg').onclick = () => { fontSize = Math.min(28, fontSize + 2); art.style.fontSize = fontSize + 'px'; };
-    overlay.querySelectorAll('[data-th]').forEach(btn => btn.onclick = () => { overlay.dataset.theme = btn.dataset.th; });
-    const close = () => { stopSpeech(); overlay.remove(); document.documentElement.style.overflow = ''; };
-    overlay.querySelector('#__fr_close').onclick = close;
-    window.addEventListener('keydown', function onEsc(e) {
-      if (e.key === 'Escape' && document.getElementById('__ferrum_reader_overlay')) {
-        close(); window.removeEventListener('keydown', onEsc);
-      }
-    });
+    smBtn.onclick = () => { fontSize = Math.max(14, fontSize - 2); art.style.fontSize = fontSize + 'px'; };
+    lgBtn.onclick = () => { fontSize = Math.min(28, fontSize + 2); art.style.fontSize = fontSize + 'px'; };
+    thObsBtn.onclick = () => { overlay.dataset.theme = 'obsidian'; };
+    thSepBtn.onclick = () => { overlay.dataset.theme = 'sepia'; };
+    thLgtBtn.onclick = () => { overlay.dataset.theme = 'light'; };
+
+    function onEsc(e) {
+      if (e.key === 'Escape') close();
+    }
+    function close() {
+      window.removeEventListener('keydown', onEsc);
+      activeReaderClose = null;
+      stopSpeech();
+      overlay.remove();
+      document.documentElement.style.overflow = '';
+    }
+    activeReaderClose = close;
+    closeBtn.onclick = close;
+    window.addEventListener('keydown', onEsc);
 
     document.documentElement.style.overflow = 'hidden';
     document.body.appendChild(overlay);
@@ -1235,45 +1356,9 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     }
   };
 
-  // --- 7. ON-DEMAND VAULT CREDENTIAL AUTOFILL ---
-  window.__ferrumAutofill = function(username, password) {
-    const setVal = (el, val) => {
-      if (!el) return;
-      const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-      if (proto && proto.set) proto.set.call(el, val);
-      else el.value = val;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    };
-
-    const passInputs = Array.from(document.querySelectorAll('input[type="password"]'))
-      .filter(el => el.offsetParent !== null);
-    let filled = 0;
-
-    if (passInputs.length) {
-      const pw = passInputs[0];
-      setVal(pw, password);
-      filled++;
-      const form = pw.closest('form') || document;
-      const userCandidates = Array.from(form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="mail" i], input[autocomplete="username"]'))
-        .filter(el => el.offsetParent !== null && el !== pw);
-      if (userCandidates.length && username) {
-        setVal(userCandidates[0], username);
-        filled++;
-      }
-    } else if (username) {
-      const email = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="mail" i]');
-      if (email && email.offsetParent !== null) {
-        setVal(email, username);
-        filled++;
-      }
-    }
-    return String(filled);
-  };
-
-  // --- 8. VISUAL ELEMENT PICKER (uBlock Origin style) ---
+  // --- 7. VISUAL ELEMENT PICKER (uBlock Origin style — Top Frame Only) ---
   window.__ferrumStartElementPicker = function() {
-    if (window.__ferrumPickerActive) return;
+    if (!IS_TOP || window.__ferrumPickerActive) return;
     window.__ferrumPickerActive = true;
 
     const hl = document.createElement('div');
@@ -1370,7 +1455,7 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
       cleanup();
       if (sel) {
         try { target.style.setProperty('display', 'none', 'important'); } catch (_) {}
-        postBridge({ kind: 'element_picked', host: location.hostname, selector: sel });
+        postBridge({ kind: 'element_picked', selector: sel });
       }
     }
 
@@ -1387,38 +1472,44 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     document.addEventListener('keydown', onKey, true);
   };
 
-  // --- 9. AUTOMATIC LOGIN FORM DETECTION (Non-intrusive Vault Save Offer) ---
-  let lastReportedLogin = '';
-  function captureLoginFromRoot(root) {
-    try {
-      if (!location.hostname || location.protocol === 'file:') return;
-      const scope = root && root.querySelectorAll ? root : document;
-      const pw = Array.from(scope.querySelectorAll('input[type="password"]'))
-        .find(el => el.value && el.value.length >= 3);
-      if (!pw) return;
-      const form = pw.closest('form') || document;
-      const userEl = Array.from(form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="mail" i], input[autocomplete="username"]'))
-        .find(el => el !== pw && el.value && el.value.trim().length > 0);
-      const username = userEl ? userEl.value.trim() : '';
-      const password = pw.value;
-      const sig = location.hostname + '|' + username + '|' + password.length;
-      if (sig === lastReportedLogin) return;
-      lastReportedLogin = sig;
-      postBridge({
-        kind: 'login_detected',
-        host: location.hostname,
-        username,
-        password
-      });
-    } catch (_) {}
-  }
-
-  document.addEventListener('submit', (e) => captureLoginFromRoot(e.target), true);
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target && e.target.type === 'password' && e.target.value) {
-      captureLoginFromRoot(e.target.closest('form') || document);
+  // --- 8. AUTOMATIC LOGIN FORM DETECTION (Top Frame + Trusted Gesture + HTTPS Only) ---
+  if (IS_TOP) {
+    let lastReportedLogin = '';
+    function captureLoginFromRoot(root) {
+      try {
+        const isSecure = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+        if (!location.hostname || !isSecure) return;
+        const scope = root && root.querySelectorAll ? root : document;
+        const pw = Array.from(scope.querySelectorAll('input[type="password"]'))
+          .find(el => el.value && el.value.length >= 3);
+        if (!pw) return;
+        const form = pw.closest('form') || document;
+        const userEl = Array.from(form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="mail" i], input[autocomplete="username"]'))
+          .find(el => el !== pw && el.value && el.value.trim().length > 0);
+        const username = userEl ? userEl.value.trim() : '';
+        const password = pw.value;
+        const sig = location.hostname + '|' + username + '|' + password.length;
+        if (sig === lastReportedLogin) return;
+        lastReportedLogin = sig;
+        postBridge({
+          kind: 'login_detected',
+          username,
+          password
+        });
+      } catch (_) {}
     }
-  }, true);
+
+    document.addEventListener('submit', (e) => {
+      if (!e.isTrusted) return;
+      captureLoginFromRoot(e.target);
+    }, true);
+    document.addEventListener('keydown', (e) => {
+      if (!e.isTrusted) return;
+      if (e.key === 'Enter' && e.target && e.target.type === 'password' && e.target.value) {
+        captureLoginFromRoot(e.target.closest('form') || document);
+      }
+    }, true);
+  }
 
   // --- 10. ISOLATED HOVER LINK PREVIEW & BOTTOM-RIGHT TOAST OVERLAY (Top Frame Only) ---
   if (window.top === window) {
@@ -1663,22 +1754,33 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
       `;
       twPill = document.createElement('div');
       twPill.className = 'pill';
-      twPill.innerHTML = `
-        <span class="badge"><span class="dot"></span>Modo Twitch Discreto</span>
-        <div class="title">Anuncio reducido y silenciado</div>
-        <div class="sub"></div>
-        <div class="actions">
-          <button type="button" class="btn" id="mbtn">Activar sonido</button>
-          <button type="button" class="btn" id="ebtn">Ver normal</button>
-        </div>
-      `;
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      badge.append(dot, document.createTextNode('Modo Twitch Discreto'));
+      const ttl = document.createElement('div');
+      ttl.className = 'title';
+      ttl.textContent = 'Anuncio reducido y silenciado';
+      twCdEl = document.createElement('div');
+      twCdEl.className = 'sub';
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      twMuteBtn = document.createElement('button');
+      twMuteBtn.type = 'button';
+      twMuteBtn.className = 'btn';
+      twMuteBtn.textContent = 'Activar sonido';
+      const expandBtn = document.createElement('button');
+      expandBtn.type = 'button';
+      expandBtn.className = 'btn';
+      expandBtn.textContent = 'Ver normal';
+      actions.append(twMuteBtn, expandBtn);
+      twPill.append(badge, ttl, twCdEl, actions);
+
       twShadow.appendChild(st);
       twShadow.appendChild(twPill);
       document.documentElement.appendChild(twHost);
 
-      twCdEl = twPill.querySelector('.sub');
-      twMuteBtn = twPill.querySelector('#mbtn');
-      const expandBtn = twPill.querySelector('#ebtn');
       if (twMuteBtn) {
         twMuteBtn.onclick = (e) => {
           e.stopPropagation();

@@ -31,18 +31,19 @@
   let dragging = false;
   let lastX = 0;
 
-  window.addEventListener('mousedown', (e) => {
+  window.addEventListener('dblclick', () => {
+    send({ cmd: 'set_split_ratio', ratio: 0.5 });
+  });
+
+  document.body.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
-    if (e.detail === 2) {
-      send({ cmd: 'set_split_ratio', ratio: 0.5 });
-      return;
-    }
     dragging = true;
     lastX = e.screenX;
     document.body.classList.add('dragging');
+    try { document.body.setPointerCapture(e.pointerId); } catch (_) {}
   });
 
-  window.addEventListener('mousemove', (e) => {
+  document.body.addEventListener('pointermove', (e) => {
     if (!dragging) return;
     const dx = e.screenX - lastX;
     if (Math.abs(dx) >= 2) {
@@ -51,11 +52,16 @@
     }
   });
 
-  window.addEventListener('mouseup', () => {
+  const endDrag = (e) => {
     if (!dragging) return;
     dragging = false;
     document.body.classList.remove('dragging');
-  });
+    if (e && e.pointerId !== undefined) {
+      try { document.body.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+  };
+  document.body.addEventListener('pointerup', endDrag);
+  document.body.addEventListener('pointercancel', endDrag);
 </script>
 </body>
 </html>

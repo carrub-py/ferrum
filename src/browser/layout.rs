@@ -147,9 +147,13 @@ impl BrowserApp {
     pub(super) fn apply_tab_visibility_physical(&mut self, phys_w: i32, phys_h: i32, scale: f64) {
         let (primary_rect, divider_rect, secondary_rect) =
             self.split_layout_physical(phys_w, phys_h, scale);
-        let active_id = self.active_tab_id;
         let split_id = self.split_tab_id;
         let is_fs = self.is_fullscreen;
+        // If HTML5 video fullscreen was triggered from the right Split View pane, show that tab full-window!
+        let effective_primary_id = match (is_fs, self.fullscreen_tab_id) {
+            (true, Some(fs_id)) if self.tabs.iter().any(|t| t.id == fs_id) => fs_id,
+            _ => self.active_tab_id,
+        };
 
         // PASS 1: Position, raise, and reveal ACTIVE tab(s) & split divider FIRST
         for tab in &mut self.tabs {
@@ -157,7 +161,7 @@ impl BrowserApp {
                 tab.is_visible = false;
                 continue;
             };
-            let is_primary = tab.id == active_id;
+            let is_primary = tab.id == effective_primary_id;
             let is_secondary = !is_fs && split_id == Some(tab.id) && secondary_rect.is_some();
 
             if is_primary {
@@ -223,7 +227,7 @@ impl BrowserApp {
                 tab.is_visible = false;
                 continue;
             };
-            let is_primary = tab.id == active_id;
+            let is_primary = tab.id == effective_primary_id;
             let is_secondary = !is_fs && split_id == Some(tab.id) && secondary_rect.is_some();
 
             if !is_primary && !is_secondary && tab.is_visible {
@@ -322,25 +326,23 @@ impl BrowserApp {
                 webview_hooks::destroy_webview_smooth(vw);
             }
 
-            if panel_px > 0 {
-                webview_hooks::set_webview_bounds_physical(
-                    &self.panel_webview,
-                    phys_w - panel_px,
-                    top_px,
-                    panel_px,
-                    body_h_px,
-                );
-                #[cfg(target_os = "windows")]
-                let _ = self
-                    .panel_webview
-                    .set_memory_usage_level(MemoryUsageLevel::Normal);
-                webview_hooks::show_webview_smooth(&self.panel_webview);
-            } else {
-                webview_hooks::hide_webview_smooth(&self.panel_webview);
-                #[cfg(target_os = "windows")]
-                let _ = self
-                    .panel_webview
-                    .set_memory_usage_level(MemoryUsageLevel::Low);
+            if let Some(pw) = &self.panel_webview {
+                if panel_px > 0 {
+                    webview_hooks::set_webview_bounds_physical(
+                        pw,
+                        phys_w - panel_px,
+                        top_px,
+                        panel_px,
+                        body_h_px,
+                    );
+                    #[cfg(target_os = "windows")]
+                    let _ = pw.set_memory_usage_level(MemoryUsageLevel::Normal);
+                    webview_hooks::show_webview_smooth(pw);
+                } else {
+                    webview_hooks::hide_webview_smooth(pw);
+                    #[cfg(target_os = "windows")]
+                    let _ = pw.set_memory_usage_level(MemoryUsageLevel::Low);
+                }
             }
         }
 

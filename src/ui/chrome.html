@@ -93,7 +93,7 @@
   .left-group, .right-group { display: flex; align-items: center; gap: 2px; min-width: 0; flex-shrink: 0; }
   .right-group { justify-content: flex-end; }
 
-  button, input, .tab, .omnibox, .ws-btn, .bm-chip, .tabs-scroll { app-region: no-drag; }
+  button, input, .tab, .tgrp-pill, .new-tab-btn, .omnibox, .ws-btn, .bm-chip { app-region: no-drag; }
 
   @media (max-width: 920px) {
     .toolbar {
@@ -543,7 +543,7 @@
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><rect x="12" y="11" width="7" height="6" rx="1" fill="currentColor" stroke="none"/></svg>
         </button>
         <button type="button" class="obtn reveal secondary" id="btn-reader" title="Modo Lectura (Alt+R)">Aa</button>
-        <button type="button" class="obtn reveal secondary" id="btn-dark" title="Modo Oscuro OLED (Alt+D)">
+        <button type="button" class="obtn reveal secondary" id="btn-dark" title="Modo Oscuro OLED (Alt+Shift+D)">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
         <button type="button" class="obtn reveal" id="btn-star" title="Guardar marcador (Ctrl+D)">
@@ -773,8 +773,8 @@
       el.draggable = true;
       el.ondragstart = () => { draggedTabId = tab.id; };
       el.ondragend = (e) => {
-        // Tear-off gesture: dragging a tab far below the tab bar opens it in a new window
-        if (draggedTabId === tab.id && s.tabs.length > 1 && e.clientY > 108) {
+        // Tear-off gesture: dragging a tab clearly below the chrome opens it in a new window
+        if (draggedTabId === tab.id && s.tabs.length > 1 && e.clientY > 148 && e.clientY < 4000) {
           send({ cmd: 'move_tab_to_new_window', id: tab.id });
         }
         draggedTabId = null;
@@ -791,6 +791,16 @@
       };
 
       el.appendChild(createTabIcon(tab));
+
+      if (tab.pinned && (tab.is_playing_audio || tab.is_muted)) {
+        const aud = document.createElement('button');
+        aud.className = 'tab-audio' + (tab.is_muted ? ' muted' : '');
+        aud.style.cssText = 'position:absolute;right:1px;bottom:1px;width:13px;height:13px;background:rgba(10,10,14,0.88);border-radius:99px;';
+        aud.title = tab.is_muted ? 'Activar audio (Ctrl+M)' : 'Silenciar (Ctrl+M)';
+        aud.innerHTML = tab.is_muted ? SVG_MUTE : SVG_VOL;
+        aud.onclick = (e) => { e.stopPropagation(); send({ cmd: 'toggle_mute_tab', id: tab.id }); };
+        el.appendChild(aud);
+      }
 
       if (!tab.pinned) {
         const title = document.createElement('span');
@@ -907,10 +917,24 @@
     if (contextGroupId) {
       const grp = (s.tab_groups || []).find(g => g.id === contextGroupId);
       if (grp) {
-        lbl.textContent = 'Grupo: ' + grp.name;
-        mk(grp.collapsed ? 'Expandir grupo' : 'Colapsar grupo', () => send({ cmd: 'toggle_tab_group_collapse', group_id: grp.id }));
+        lbl.textContent = 'Grupo:';
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'find-input';
+        inp.style.width = '126px';
+        inp.value = grp.name;
+        inp.placeholder = 'Nombre del grupo';
+        inp.onkeydown = (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            send({ cmd: 'rename_tab_group', group_id: grp.id, name: inp.value, color: null });
+          }
+        };
+        inp.onchange = () => send({ cmd: 'rename_tab_group', group_id: grp.id, name: inp.value, color: null });
+        ctxBar.appendChild(inp);
+        mk(grp.collapsed ? 'Expandir' : 'Colapsar', () => send({ cmd: 'toggle_tab_group_collapse', group_id: grp.id }));
         const nextColor = GROUP_COLORS[(GROUP_COLORS.indexOf(grp.color) + 1) % GROUP_COLORS.length];
-        mk('Cambiar color', () => send({ cmd: 'rename_tab_group', group_id: grp.id, name: grp.name, color: nextColor }));
+        mk('Color', () => send({ cmd: 'rename_tab_group', group_id: grp.id, name: inp.value || grp.name, color: nextColor }));
         mk('Desagrupar', () => { contextGroupId = null; send({ cmd: 'ungroup_tab_group', group_id: grp.id }); });
         mk('Cerrar grupo', () => { contextGroupId = null; send({ cmd: 'close_tab_group', group_id: grp.id }); }, 'danger');
         const xg = document.createElement('button');
@@ -1055,7 +1079,7 @@
     const ws = next.workspaces.find(w => w.id === next.active_workspace_id) || next.workspaces[0];
     if (ws) { wsDot.style.background = ws.accent; wsName.textContent = ws.name; }
     if (btnProfile) {
-      const showProfileChip = (next.profiles && next.profiles.length > 1) || (next.active_profile_id && next.active_profile_id !== 'default');
+      const showProfileChip = !!next.has_multiple_profiles || (next.profiles && next.profiles.length > 1) || (next.active_profile_id && next.active_profile_id !== 'default');
       btnProfile.style.display = showProfileChip ? '' : 'none';
       profDot.style.background = next.active_profile_accent || '#e5e5ea';
       profName.textContent = next.active_profile_name || 'Personal';
@@ -1169,7 +1193,7 @@
   function wireDrag(el) {
     el.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest('button, input, .tab, .omnibox, .ws-btn, .bm-chip, .tabs-scroll')) return;
+      if (e.target.closest('button, input, .tab, .tgrp-pill, .new-tab-btn, .omnibox, .ws-btn, .bm-chip')) return;
       if (e.detail === 2) send({ cmd: 'window_toggle_maximize' });
       else send({ cmd: 'window_drag' });
     });
@@ -1211,9 +1235,22 @@
       hasOverlay = false;
       send({ cmd: 'omnibox_close' });
       urlInput.blur();
+    } else if (e.key === 'Enter' && e.altKey) {
+      e.preventDefault();
+      const raw = urlInput.value.trim();
+      const useOverlay = hasOverlay;
+      hasOverlay = false;
+      editingUrl = false;
+      urlInput.blur();
+      if (useOverlay) {
+        send({ cmd: 'omnibox_key', key: 'Enter', alt_key: true });
+      } else if (raw) {
+        send({ cmd: 'new_tab', url: raw.includes('://') || raw.includes('.') ? raw : null, private: false });
+        if (!raw.includes('://') && !raw.includes('.')) send({ cmd: 'navigate', input: raw });
+      }
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      send({ cmd: 'omnibox_key', key: e.key });
+      send({ cmd: 'omnibox_key', key: e.key, alt_key: false });
     }
   };
 

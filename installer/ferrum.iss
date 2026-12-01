@@ -2,7 +2,7 @@
 ; Compilado automáticamente por GitHub Actions con Inno Setup 6 (`iscc`)
 
 #ifndef AppVersion
-  #define AppVersion "0.8.0"
+  #define AppVersion "0.9.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist"
@@ -21,7 +21,6 @@ DefaultDirName={localappdata}\Programs\FerrumBrowser
 DefaultGroupName=Ferrum Browser
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\LICENSE
@@ -74,6 +73,10 @@ Root: HKCU; Subkey: "Software\Classes\FerrumHTML\shell\open\command"; ValueType:
 [Run]
 Filename: "{app}\ferrum-browser.exe"; Description: "Abrir Ferrum Browser"; Flags: nowait postinstall skipifsilent
 
+[UninstallDelete]
+Type: files; Name: "{app}\ferrum-browser.exe.old"
+Type: files; Name: "{app}\ferrum-browser.exe.update"
+
 [Code]
 function HasWebView2Runtime(): Boolean;
 var
@@ -81,6 +84,7 @@ var
 begin
   Result :=
     (RegQueryStringValue(HKLM64, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0')) or
+    (RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0')) or
     (RegQueryStringValue(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0'));
 end;
 
@@ -88,7 +92,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrCode: Integer;
 begin
-  if (CurStep = ssPostInstall) and (not HasWebView2Runtime()) then
+  if (CurStep = ssPostInstall) and (not WizardSilent()) and (not HasWebView2Runtime()) then
   begin
     if MsgBox('Ferrum Browser requiere Microsoft Edge WebView2 Runtime, que no se detectó en este equipo. ¿Quieres abrir la página oficial de Microsoft para instalarlo?', mbConfirmation, MB_YESNO) = IDYES then
       ShellExec('open', 'https://developer.microsoft.com/en-us/microsoft-edge/webview2/', '', '', SW_SHOWNORMAL, ewNoWait, ErrCode);

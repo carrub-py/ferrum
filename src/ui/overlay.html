@@ -148,13 +148,22 @@
     navigate: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>',
   };
 
+  let currentMode = 'suggestions';
+
   function renderSiteInfo(si) {
+    currentMode = 'site_info';
     listEl.className = 'drop site-card';
-    const permOpts = (v) => `
-      <option value="deny" ${v === 'deny' ? 'selected' : ''}>Bloquear</option>
-      <option value="ask" ${v === 'ask' ? 'selected' : ''}>Preguntar</option>
-      <option value="allow" ${v === 'allow' ? 'selected' : ''}>Permitir</option>
-    `;
+    const modeLabel = { deny: 'Bloq.', ask: 'Preg.', allow: 'Perm.' };
+    const sitePermOpts = (kind) => {
+      const ov = si.site_overrides?.[kind] || 'inherit';
+      const glob = si.permissions?.[kind] || 'ask';
+      return `
+        <option value="inherit" ${ov === 'inherit' ? 'selected' : ''}>Global (${modeLabel[glob] || 'Preg.'})</option>
+        <option value="allow" ${ov === 'allow' ? 'selected' : ''}>Permitir aquí</option>
+        <option value="ask" ${ov === 'ask' ? 'selected' : ''}>Preguntar aquí</option>
+        <option value="deny" ${ov === 'deny' ? 'selected' : ''}>Bloquear aquí</option>
+      `;
+    };
     const shieldOn = si.shield_enabled && !si.site_allowlisted;
     const lockCls = si.is_punycode ? 'warn' : (si.is_private ? 'priv' : (si.is_https ? '' : 'warn'));
     const lockSvg = (si.is_https && !si.is_punycode)
@@ -210,10 +219,11 @@
       </div>
 
       <div class="si-box">
-        <div class="si-row"><span class="si-lbl">Notificaciones</span><select class="si-sel" data-p="notifications">${permOpts(si.permissions.notifications)}</select></div>
-        <div class="si-row"><span class="si-lbl">Ubicación</span><select class="si-sel" data-p="geolocation">${permOpts(si.permissions.geolocation)}</select></div>
-        <div class="si-row"><span class="si-lbl">Cámara y micrófono</span><select class="si-sel" data-p="camera_mic">${permOpts(si.permissions.camera_mic)}</select></div>
-        <div class="si-row"><span class="si-lbl">Portapapeles</span><select class="si-sel" data-p="clipboard">${permOpts(si.permissions.clipboard)}</select></div>
+        <div class="si-row"><span class="si-lbl">Notificaciones</span><select class="si-sel" data-p="notifications">${sitePermOpts('notifications')}</select></div>
+        <div class="si-row"><span class="si-lbl">Ubicación</span><select class="si-sel" data-p="geolocation">${sitePermOpts('geolocation')}</select></div>
+        <div class="si-row"><span class="si-lbl">Cámara</span><select class="si-sel" data-p="camera">${sitePermOpts('camera')}</select></div>
+        <div class="si-row"><span class="si-lbl">Micrófono</span><select class="si-sel" data-p="microphone">${sitePermOpts('microphone')}</select></div>
+        <div class="si-row"><span class="si-lbl">Portapapeles</span><select class="si-sel" data-p="clipboard">${sitePermOpts('clipboard')}</select></div>
       </div>
 
       <div class="si-foot">
@@ -234,7 +244,12 @@
     document.getElementById('si-reader').onclick = () => send({ cmd: 'toggle_reader_mode' });
     document.getElementById('si-dark').onclick = () => send({ cmd: 'toggle_force_dark' });
     listEl.querySelectorAll('[data-p]').forEach(sel => {
-      sel.onchange = () => send({ cmd: 'set_permission', kind: sel.dataset.p, mode: sel.value });
+      sel.onchange = () => send({
+        cmd: 'set_site_permission',
+        host: si.host,
+        kind: sel.dataset.p,
+        mode: sel.value === 'inherit' ? null : sel.value,
+      });
     });
     document.getElementById('si-cookies').onclick = () => {
       send({ cmd: 'clear_current_site_cookies' });
@@ -251,6 +266,7 @@
       renderSiteInfo(data.site_info);
       return;
     }
+    currentMode = 'suggestions';
     listEl.className = 'drop';
     listEl.innerHTML = '';
     const items = data.suggestions || [];
@@ -289,6 +305,13 @@
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') send({ cmd: 'close_overlay' });
+  });
+  window.addEventListener('blur', () => {
+    if (currentMode === 'site_info' && document.activeElement?.tagName !== 'SELECT') {
+      setTimeout(() => {
+        if (!document.hasFocus()) send({ cmd: 'close_overlay' });
+      }, 120);
+    }
   });
 </script>
 </body>
