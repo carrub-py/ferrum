@@ -1433,7 +1433,24 @@ pub fn is_safe_css_selector(selector: &str) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    !lower.contains("/*") && !lower.contains("*/") && !lower.contains("url(")
+    if lower.contains("/*")
+        || lower.contains("*/")
+        || lower.contains("url(")
+        || lower.contains(":has-text(")
+        || lower.contains(":-abp-")
+        || lower.contains(":xpath(")
+        || lower.contains(":upward(")
+        || lower.contains(":matches-css(")
+        || lower.contains(":style(")
+        || lower.contains(":remove(")
+    {
+        return false;
+    }
+    // Never allow a cosmetic rule to hide the entire document or SPA root container
+    !matches!(
+        lower.as_str(),
+        "html" | "body" | "main" | "#root" | "#app" | "#__next" | "#react-root" | "*"
+    )
 }
 
 fn sanitize_download_filename(suggested_filename: &str) -> String {
@@ -1604,6 +1621,9 @@ mod tests {
             "div } body { background: url(https://evil.test)"
         ));
         assert!(!is_safe_css_selector("@import 'https://evil.test/x.css'"));
+        assert!(!is_safe_css_selector("body"));
+        assert!(!is_safe_css_selector("#react-root"));
+        assert!(!is_safe_css_selector("div:has-text(Sponsored)"));
 
         assert_eq!(sanitize_download_filename("CON.txt"), "_CON.txt");
         assert_eq!(sanitize_download_filename("invoice.pdf. "), "invoice.pdf");

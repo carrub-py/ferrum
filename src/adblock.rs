@@ -621,7 +621,7 @@ impl AdBlockEngine {
 
         if is_main_document
             && let Some(site_host) = page_host
-            && same_registrable_domain(&req_host, site_host)
+            && same_first_party(&req_host, site_host)
         {
             return None;
         }
@@ -635,9 +635,20 @@ impl AdBlockEngine {
 
         // Fast built-in domain match
         if let Some(category) = self.match_builtin_domain(&req_host) {
+            // Never break top-level navigations or redirects to sites on tracker/analytics/social lists;
+            // only block third-party ad iframes when browsing another site.
+            if is_main_document {
+                let is_third_party_ad_iframe = category == BlockCategory::Ad
+                    && page_host
+                        .map(|ph| !same_first_party(&req_host, ph))
+                        .unwrap_or(false);
+                if !is_third_party_ad_iframe {
+                    return None;
+                }
+            }
             if category == BlockCategory::Social
                 && let Some(site_host) = page_host
-                && same_registrable_domain(&req_host, site_host)
+                && same_first_party(&req_host, site_host)
             {
                 return None;
             }
@@ -674,7 +685,7 @@ impl AdBlockEngine {
                 None => parsed.path().to_ascii_lowercase(),
             };
             let is_third_party = page_host
-                .map(|ph| !same_registrable_domain(&req_host, ph))
+                .map(|ph| !same_first_party(&req_host, ph))
                 .unwrap_or(true);
 
             for &(pattern, category, third_party_only) in URL_SUBSTRING_RULES {
@@ -808,6 +819,55 @@ fn same_registrable_domain(host_a: &str, host_b: &str) -> bool {
     }
 }
 
+/// Treats known sibling first-party domains (e.g. `x.com` / `twitter.com` / `twimg.com` / `t.co`,
+/// or `instagram.com` / `facebook.com`) as first-party so sites never break their own assets/redirects.
+fn same_first_party(host_a: &str, host_b: &str) -> bool {
+    if same_registrable_domain(host_a, host_b) {
+        return true;
+    }
+    const FIRST_PARTY_GROUPS: &[&[&str]] = &[
+        &["x.com", "twitter.com", "twimg.com", "t.co"],
+        &[
+            "facebook.com",
+            "fbcdn.net",
+            "instagram.com",
+            "threads.net",
+            "whatsapp.com",
+            "messenger.com",
+            "meta.com",
+        ],
+        &[
+            "google.com",
+            "gstatic.com",
+            "googleapis.com",
+            "googleusercontent.com",
+            "youtube.com",
+            "ytimg.com",
+            "googlevideo.com",
+        ],
+        &[
+            "microsoft.com",
+            "live.com",
+            "office.com",
+            "microsoftonline.com",
+            "bing.com",
+        ],
+        &["twitch.tv", "jtvnw.net", "ttvnw.net"],
+        &[
+            "reddit.com",
+            "redd.it",
+            "redditstatic.com",
+            "redditmedia.com",
+        ],
+    ];
+    let (Some(a), Some(b)) = (registrable_domain(host_a), registrable_domain(host_b)) else {
+        return false;
+    };
+    FIRST_PARTY_GROUPS
+        .iter()
+        .any(|g| g.contains(&a.as_str()) && g.contains(&b.as_str()))
+}
+
 fn truncate_url(url: &str, max: usize) -> String {
     if url.len() <= max {
         url.to_string()
@@ -872,8 +932,8 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     .taboola-widget,
     #taboola-below-article-thumbnails,
     .OUTBRAIN,
-    [class*="outbrain"],
-    [id*="taboola"],
+    [class*="outbrain"]:not(html):not(body),
+    [id*="taboola"]:not(html):not(body),
     iframe[src*="doubleclick.net"],
     iframe[src*="googlesyndication.com"],
     iframe[src*="adnxs.com"],
@@ -900,12 +960,16 @@ pub const PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT: &str = r#"
     #didomi-host, .didomi-popup-container, .didomi-notice-popup,
     #CybotCookiebotDialog, #CybotCookiebotDialogBodyUnderlay,
     .qc-cmp2-container, #qc-cmp2-main,
-    [id*="sp_message_container"], .sp-message-open,
+    [id^="sp_message_container"],
     #usercentrics-root, #truste-consent-track,
     .fc-consent-root, .fc-dialog-overlay,
-    [aria-label*="cookie" i][role="dialog"],
-    [id*="cookie-banner" i], [id*="cookie-consent" i], [id*="cookieBanner" i],
-    [class*="cookie-banner" i], [class*="cookie-consent" i], [class*="gdpr-banner" i] {
+    #cookie-banner:not(html):not(body):not(main),
+    #cookie-consent:not(html):not(body):not(main),
+    #cookieBanner:not(html):not(body):not(main),
+    .cookie-banner:not(html):not(body):not(main),
+    .cookie-consent-banner:not(html):not(body):not(main),
+    .gdpr-banner:not(html):not(body):not(main),
+    [role="dialog"][aria-label*="cookie" i]:not(html):not(body):not(main) {
       display: none !important;
       visibility: hidden !important;
       opacity: 0 !important;
@@ -2246,9 +2310,7 @@ const TRACKER_DOMAINS: &[&str] = &[
     "bugsnag.com",
     "notify.bugsnag.com",
     "rollbar.com",
-    "branch.io",
     "api2.branch.io",
-    "app.link",
     "appsflyer.com",
     "adjust.com",
     "kochava.com",
@@ -2260,7 +2322,6 @@ const TRACKER_DOMAINS: &[&str] = &[
     "clevertap.com",
     "moengage.com",
     "webengage.com",
-    "hubspot.com",
     "js.hs-analytics.net",
     "js.hs-scripts.com",
     "js.hs-banner.com",
@@ -2275,8 +2336,6 @@ const TRACKER_DOMAINS: &[&str] = &[
     "j.6sc.co",
     "clearbit.com",
     "x.clearbitjs.com",
-    "drift.com",
-    "intercom.io",
     "api-iam.intercom.io",
     "optimizely.com",
     "logx.optimizely.com",
@@ -2385,7 +2444,6 @@ const SOCIAL_TRACKER_DOMAINS: &[&str] = &[
     "connect.facebook.net",
     "pixel.facebook.com",
     "an.facebook.com",
-    "graph.facebook.com",
     "analytics.tiktok.com",
     "business-api.tiktok.com",
     "snap.licdn.com",
@@ -2394,7 +2452,6 @@ const SOCIAL_TRACKER_DOMAINS: &[&str] = &[
     "tr.snapchat.com",
     "sc-static.net",
     "analytics.twitter.com",
-    "t.co",
     "platform.twitter.com",
     "syndication.twitter.com",
     "pixel.reddit.com",
@@ -2484,5 +2541,38 @@ mod tests {
         assert_eq!(snap.daily.last().unwrap().blocked, 2);
         assert_eq!(snap.top_domains.len(), 2);
         assert_eq!(snap.categories.len(), 2);
+
+        // Regression tests for modern web compatibility (X / Twitter, Tailwind CSS v4, OAuth, direct navigations)
+        assert!(
+            !PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT.contains(r#"[class*="cookie-banner""#),
+            "Wildcard cookie-banner CSS selector breaks Tailwind apps like x.com"
+        );
+        assert!(
+            !PAGE_SHIELD_AND_TOOLS_INIT_SCRIPT.contains(".sp-message-open"),
+            ".sp-message-open is placed on <html>/<body> by Sourcepoint and hides entire pages"
+        );
+        assert!(
+            engine
+                .check_request("https://t.co/abc123", Some("x.com"), "document", true)
+                .is_none(),
+            "t.co outbound links from x.com must never be blocked"
+        );
+        assert!(
+            engine
+                .check_request(
+                    "https://platform.twitter.com/widgets.js",
+                    Some("x.com"),
+                    "script",
+                    false
+                )
+                .is_none(),
+            "Sibling twitter.com assets on x.com must be treated as first-party"
+        );
+        assert!(
+            engine
+                .check_request("https://posthog.com/", Some("google.com"), "document", true)
+                .is_none(),
+            "Top-level navigation to tracker/analytics company sites must not return blank 204"
+        );
     }
 }

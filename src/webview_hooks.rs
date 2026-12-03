@@ -24,6 +24,29 @@ pub struct NavState {
 }
 
 #[cfg(target_os = "windows")]
+fn is_oauth_popup_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "accounts.google.com"
+            | "appleid.apple.com"
+            | "login.microsoftonline.com"
+            | "login.live.com"
+            | "id.twitch.tv"
+            | "discord.com"
+            | "github.com"
+            | "www.facebook.com"
+            | "m.facebook.com"
+    ) || h.ends_with(".auth0.com")
+        || h.ends_with(".okta.com")
+        || h.starts_with("auth.")
+        || h.starts_with("oauth.")
+        || h.starts_with("login.")
+        || h.starts_with("accounts.")
+        || h.starts_with("sso.")
+}
+
+#[cfg(target_os = "windows")]
 pub type DownloadOpsMap = Rc<
     RefCell<
         HashMap<
@@ -61,7 +84,7 @@ pub fn attach_content_hooks(
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
-        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_4, ICoreWebView2_8,
+        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT, ICoreWebView2_4, ICoreWebView2_8,
         ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_22,
         ICoreWebView2Environment9, ICoreWebView2PermissionRequestedEventArgs3,
         ICoreWebView2Profile6, ICoreWebView2Settings4,
@@ -156,7 +179,7 @@ pub fn attach_content_hooks(
             &mut token,
         );
 
-        // 0b. Native Popup Blocker & New Window Handler with IsUserInitiated + AdBlock check
+        // 0b. Native Popup Blocker & New Window Handler with IsUserInitiated + OAuth Popup Preservation
         let tab_id_pop = tab_id_cell.clone();
         let tab_host_pop = tab_host.clone();
         let adblock_pop = adblock.clone();
@@ -166,7 +189,6 @@ pub fn attach_content_hooks(
                 let Some(args) = args else {
                     return Ok(());
                 };
-                let _ = args.SetHandled(true);
                 let uri = {
                     let mut raw = PWSTR::null();
                     if args.Uri(&mut raw).is_ok() {
@@ -175,7 +197,8 @@ pub fn attach_content_hooks(
                         String::new()
                     }
                 };
-                if uri.is_empty() || uri == "about:blank" || is_dangerous_scheme(&uri) {
+                if is_dangerous_scheme(&uri) {
+                    let _ = args.SetHandled(true);
                     return Ok(());
                 }
 
@@ -185,9 +208,30 @@ pub fn attach_content_hooks(
                 let page_host = tab_host_pop.read().ok().and_then(|g| g.clone());
                 let target_host = extract_host(&uri).unwrap_or_else(|| "popup".to_string());
 
+                // Detect sized/positioned modal popups (`window.open(..., 'width=500,height=600')`)
+                // and OAuth/SSO sign-in popups that depend on `window.opener` staying alive.
+                let mut is_sized_popup = false;
+                if let Ok(feats) = args.WindowFeatures() {
+                    let mut has_size = BOOL::default();
+                    let mut has_pos = BOOL::default();
+                    let _ = feats.HasSize(&mut has_size);
+                    let _ = feats.HasPosition(&mut has_pos);
+                    is_sized_popup = has_size.as_bool() || has_pos.as_bool();
+                }
+
+                if uri.is_empty() || uri == "about:blank" {
+                    if user_initiated {
+                        // Allow OAuth/payment flows that open `about:blank` and set location while keeping `window.opener`
+                        let _ = args.SetHandled(false);
+                    } else {
+                        let _ = args.SetHandled(true);
+                    }
+                    return Ok(());
+                }
+
                 let blocked_decision = adblock_pop.read().ok().and_then(|engine| {
                     if let Some(dec) =
-                        engine.check_request(&uri, page_host.as_deref(), "document", false)
+                        engine.check_request(&uri, page_host.as_deref(), "document", true)
                     {
                         return Some(dec);
                     }
@@ -209,6 +253,7 @@ pub fn attach_content_hooks(
                 });
 
                 if let Some(decision) = blocked_decision {
+                    let _ = args.SetHandled(true);
                     let tab_id = tab_id_pop.load(Ordering::Relaxed);
                     if tab_id > 0 {
                         if let Ok(mut engine) = adblock_pop.write() {
@@ -219,7 +264,11 @@ pub fn attach_content_hooks(
                             host: decision.domain,
                         });
                     }
+                } else if user_initiated && (is_sized_popup || is_oauth_popup_host(&target_host)) {
+                    // Preserve `window.opener` via WebView2's native popup window for Google/Apple/SSO/payment dialogs
+                    let _ = args.SetHandled(false);
                 } else {
+                    let _ = args.SetHandled(true);
                     let _ = proxy_pop.send_event(BrowserEvent::OpenNewTabUrl(uri));
                 }
                 Ok(())
@@ -228,13 +277,15 @@ pub fn attach_content_hooks(
         );
 
         // 1. Real Chromium network-level ad, tracker, EasyList & malware interception
+        //    Scope to DOCUMENT requests so modern SPA Service Workers (X, Discord, YouTube, Figma)
+        //    never stall waiting on the Rust UI thread for cache/fetch interception.
         let star = HSTRING::from("*");
         match core.cast::<ICoreWebView2_22>() {
             Ok(core22) => {
                 let _ = core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
                     &star,
                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
                 );
             }
             Err(_) => {
@@ -271,10 +322,11 @@ pub fn attach_content_hooks(
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
-                    c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => {
+                    c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                        || c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH =>
+                    {
                         "xmlhttprequest"
                     }
-                    c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "fetch",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
                     _ => "other",
                 };
