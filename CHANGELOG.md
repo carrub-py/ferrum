@@ -2,6 +2,13 @@
 
 Todos los cambios notables de **Ferrum Browser** se documentan en este archivo.
 
+## [0.9.1] — 2026-12-04
+
+### Compatibilidad Web (X / Twitter, Tailwind CSS v4, OAuth y Service Workers)
+- **Corrección de pantalla negra en X (`x.com`) y aplicaciones Tailwind CSS v4:** se eliminaron los selectores comodín amplios (`[class*="cookie-banner" i]`, `[class*="cookie-consent" i]`, `[class*="gdpr-banner" i]` y `.sp-message-open`) de `COOKIE_BANNER_CSS` que ocultaban contenedores raíz con variables CSS (`--x-cookie-banner-clearance`), y se endureció `is_safe_css_selector` para rechazar selectores que apunten a `html`, `body`, `#root`/`#react-root` o pseudo-selectores procedimentales no-CSS (`:has-text(...)`, `:-abp-...`).
+- **Inicio de sesión OAuth / SSO intacto (`window.opener`):** `NewWindowRequested` ahora conserva ventanas popup nativas para flujos iniciados por el usuario con dimensiones/posición (`window.open`), `about:blank` o proveedores OAuth (Google, Apple, Microsoft, Twitch, etc.), manteniendo el bloqueo de popups automáticos y abriendo enlaces `target="_blank"` en nuevas pestañas.
+- **Enlaces salientes, dominios hermanos y Service Workers:** se removieron `t.co`, `app.link`, `graph.facebook.com`, `hubspot.com`, `intercom.io` y `drift.com` raíz de bloqueos globales, se añadieron grupos first-party hermanos (`x.com` / `twitter.com` / `twimg.com` / `t.co`, Meta, Google/YouTube, Microsoft, Twitch y Reddit), se evitó bloquear navegaciones de documento principal por listas de trackers, se mapeó `FETCH` a `"xmlhttprequest"` para respetar excepciones `@@...$xmlhttprequest` en `adblock-rust`, y se acotó la intercepción de red a `DOCUMENT` para no frenar Service Workers modernos.
+
 ## [0.9.0] — 2026-12-01
 
 ### Auditoría Integral de Seguridad, Rendimiento, Memoria y UX
